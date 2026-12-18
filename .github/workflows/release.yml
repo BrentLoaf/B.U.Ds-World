@@ -71,6 +71,7 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: B.U.D ${{ env.TAG }}
+          prerelease: ${{ contains(env.TAG, '-') }}
           files: |
             out/BUD-Windows.zip
             out/bud-app.tar.gz

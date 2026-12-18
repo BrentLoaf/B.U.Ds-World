@@ -8,7 +8,7 @@ export function createPlayer(camera, world, canvas, mats) {
     keys: new Set(), move: new THREE.Vector2(), held: null, holdDist: 0.9,
     eyeHeight: 1.55, onInteract: null, onHover: null, touch: false,
   };
-  const body = new CANNON.Body({ mass: 70, material: mats.ground, fixedRotation: true, linearDamping: 0.0 });
+  const body = new CANNON.Body({ mass: 70, material: mats.player, fixedRotation: true, linearDamping: 0.0, allowSleep: false }); // you never fall asleep, or the keys stop moving you
   body.addShape(new CANNON.Sphere(0.25), new CANNON.Vec3(0, 0.25, 0));
   body.addShape(new CANNON.Sphere(0.25), new CANNON.Vec3(0, 0.75, 0));
   body.position.set(-0.3, 0.02, 1.9);

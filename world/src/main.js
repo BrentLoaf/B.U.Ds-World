@@ -330,21 +330,28 @@ function setEyeRes(res) {
 }
 setEyeRes(64);
 link.on('info', (m) => { if (m.ready) { setEyeRes(m.eyeRes); sizeNote(); } });
-function seeThroughEyes() {
-  const open = bud.state.eyeOpen, P = EYE * EYE;
-  for (let e = 0; e < 2; e++) {
-    const pix = eyePix[e], o = 3 + e * P;
-    if (open < 0.2) { pix.fill(0); eyeMsg.fill(0, o, o + P); continue; }
-    renderer.setRenderTarget(eyeRT);
-    renderer.render(scene, bud.eyeCams[e]);
-    renderer.setRenderTarget(null);
-    renderer.readRenderTargetPixels(eyeRT, 0, 0, EYE, EYE, pix);
-    for (let y = 0; y < EYE; y++) for (let x = 0; x < EYE; x++) {
-      const p = ((EYE - 1 - y) * EYE + x) * 4; // row 0 = top
-      eyeMsg[o + y * EYE + x] = (pix[p] * 0.3 + pix[p + 1] * 0.59 + pix[p + 2] * 0.11) * open;
+let eyesBusy = false;
+async function seeThroughEyes() {
+  if (eyesBusy) return; // the last picture is still on its way; never make the room wait
+  eyesBusy = true;
+  try {
+    const open = bud.state.eyeOpen, P = EYE * EYE;
+    for (let e = 0; e < 2; e++) {
+      const pix = eyePix[e], o = 3 + e * P;
+      if (open < 0.2) { pix.fill(0); eyeMsg.fill(0, o, o + P); continue; }
+      renderer.setRenderTarget(eyeRT);
+      renderer.render(scene, bud.eyeCams[e]);
+      renderer.setRenderTarget(null);
+      if (renderer.readRenderTargetPixelsAsync) await renderer.readRenderTargetPixelsAsync(eyeRT, 0, 0, EYE, EYE, pix);
+      else renderer.readRenderTargetPixels(eyeRT, 0, 0, EYE, EYE, pix);
+      if (pix.length !== EYE * EYE * 4) return; // eye size changed meanwhile
+      for (let y = 0; y < EYE; y++) for (let x = 0; x < EYE; x++) {
+        const p = ((EYE - 1 - y) * EYE + x) * 4; // row 0 = top
+        eyeMsg[o + y * EYE + x] = (pix[p] * 0.3 + pix[p + 1] * 0.59 + pix[p + 2] * 0.11) * open;
+      }
     }
-  }
-  link.sendBin(eyeMsg);
+    link.sendBin(eyeMsg);
+  } catch (e) { report(e); } finally { eyesBusy = false; }
 }
 function drawEyes() {
   const W = EYE * 2;
@@ -445,6 +452,25 @@ link.on('motor', (m) => {
   voice.drive(m.m, bud.state.asleep);
 });
 
+// how smoothly the room runs; written to core.log so problems can be seen
+const perf = { n: 0, t: 0, worst: 0, sent: -1, stuckT: 0, lastPos: null,
+  frame(dt) {
+    this.n++; this.t += dt; this.worst = Math.max(this.worst, dt);
+    const k = player.keys, wants = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].some(c => k.has(c)) || player.move.lengthSq() > 0.01;
+    const p = player.body.position;
+    if (wants && this.lastPos && Math.hypot(p.x - this.lastPos.x, p.z - this.lastPos.z) < 0.002 * Math.max(1, dt * 60)) this.stuckT += dt; else this.stuckT = 0;
+    this.lastPos = { x: p.x, z: p.z };
+    if (this.stuckT > 1.5) { this.stuckT = -30; link.send({ t: 'log', msg: `walking is blocked at x ${p.x.toFixed(2)} y ${p.y.toFixed(2)} z ${p.z.toFixed(2)}` }); }
+    if (this.t >= 10) {
+      const fps = this.n / this.t;
+      const now = performance.now() / 1000;
+      if (this.sent < 0 || fps < 25 || now - this.sent > 600) {
+        this.sent = now;
+        link.send({ t: 'log', msg: `room ${fps.toFixed(0)} frames/s (slowest frame ${(this.worst * 1000).toFixed(0)} ms), eyes ${EYE}x${EYE}, at x ${p.x.toFixed(2)} z ${p.z.toFixed(2)}` });
+      }
+      this.n = 0; this.t = 0; this.worst = 0;
+    }
+  } };
 // one error must never freeze the room: report it to the core log and keep going
 const reported = new Set();
 function report(e) {
@@ -460,11 +486,12 @@ function frame() {
   try { frameBody(); } catch (e) { report(e); }
 }
 function frameBody() {
-  const dt = Math.min(0.05, clock.getDelta());
+  const dt = Math.min(0.15, clock.getDelta());
+  perf.frame(dt);
   t += dt;
 
   player.update(dt);
-  world.step(1 / 60, dt, 3);
+  world.step(1 / 60, dt, 10);
   for (const toy of room.toys) { toy.mesh.position.copy(toy.body.position); toy.mesh.quaternion.copy(toy.body.quaternion); }
 
   // the room follows your real clock

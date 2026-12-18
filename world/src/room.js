@@ -14,7 +14,10 @@ export function buildRoom(scene, world) {
     toy: new CANNON.Material('toy'),
     bouncy: new CANNON.Material('bouncy'),
     soft: new CANNON.Material('soft'),
+    player: new CANNON.Material('player'),
   };
+  // your body glides: the walking code controls your speed, so the floor must not grip you
+  for (const m of ['ground', 'toy', 'bouncy', 'soft']) world.addContactMaterial(new CANNON.ContactMaterial(mats.player, mats[m], { friction: 0, restitution: 0 }));
   world.addContactMaterial(new CANNON.ContactMaterial(mats.ground, mats.toy, { friction: 0.5, restitution: 0.2 }));
   world.addContactMaterial(new CANNON.ContactMaterial(mats.ground, mats.bouncy, { friction: 0.4, restitution: 0.75 }));
   world.addContactMaterial(new CANNON.ContactMaterial(mats.toy, mats.bouncy, { friction: 0.3, restitution: 0.6 }));

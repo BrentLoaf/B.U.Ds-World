@@ -101,7 +101,7 @@ link.on('pause', refreshTop); link.on('open', refreshTop); link.on('close', refr
 // ---------- phase card (growing, before birth, offline…) ----------
 function showPhase() {
   const p = link.phase, card = $('phaseCard');
-  const hide = p.phase === 'live';
+  const hide = p.phase === 'live' || p.phase === 'needFolder';
   card.classList.toggle('hidden', hide);
   if (hide) return;
   const texts = {
@@ -112,6 +112,7 @@ function showPhase() {
     stopping: ['Saving his brain', 'Then everything shuts down.'],
     off: [p.text, 'Start BUD.exe to wake him.'],
     error: ['Something went wrong', p.text],
+    needFolder: ['Choose where to save his brain', ''],
     starting: ['Starting', ''],
   };
   const [title, sub] = texts[p.phase] || [p.text, ''];
@@ -122,6 +123,18 @@ function showPhase() {
   $('phaseBar').style.width = `${Math.round((p.frac || 0) * 100)}%`;
 }
 link.on('phase', showPhase);
+// ---------- "his brain can't be saved here" ----------
+let folderNeed = false, folderProblem = null;
+function showFolderCard() {
+  const c = $('folderCard');
+  if (link.phase.phase === 'needFolder') { $('folderTitle').textContent = 'Choose where to save his brain'; $('folderText').textContent = link.phase.text; c.classList.remove('hidden'); return; }
+  if (folderProblem) { $('folderTitle').textContent = "His brain couldn't be saved"; $('folderText').textContent = `${folderProblem.error}. Choose a folder on a drive with more space and he'll be saved there right away.`; c.classList.remove('hidden'); return; }
+  c.classList.add('hidden');
+}
+link.on('phase', showFolderCard);
+link.on('backupProblem', (m) => { folderProblem = m.problem; if (m.onShutdown) toast("He wasn't shut down, because his brain couldn't be saved yet"); showFolderCard(); });
+$('folderChoose').onclick = () => { if (document.pointerLockElement) document.exitPointerLock(); link.send({ t: 'backupBrowse' }); toast('Choose a folder in the window that opened (it may be behind your browser)'); };
+$('folderGo').onclick = () => { const d = $('folderInput').value.trim(); if (d) link.send({ t: 'backupMove', dir: d }); };
 showPhase();
 link.on('notify', (m) => toast(m.text));
 link.on('backup', (m) => {
@@ -137,7 +150,8 @@ link.on('backupInfo', (m) => {
   if (m.moving) { backupMoving = true; $('btnBackupMove').disabled = true; return; }
   if (m.error) toast(m.error);
   if (m.browsed) $('backupManual').classList.remove('hidden'); // no folder picker (or cancelled): type it instead
-  if (m.moved) { toast(`His backup now lives in ${m.dir}`); $('backupManual').classList.add('hidden'); }
+  if (m.moved) { toast(`His brain will be saved in ${m.dir}`); $('backupManual').classList.add('hidden'); folderProblem = null; showFolderCard(); }
+  if (m.browsed) $('folderInput').focus?.();
   if (backupMoving && !m.moving) { backupMoving = false; $('btnBackupMove').disabled = false; }
 });
 $('btnBackupMove').onclick = () => { if (document.pointerLockElement) document.exitPointerLock(); link.send({ t: 'backupBrowse' }); toast('Choose a folder in the window that opened (it may be behind your browser)'); };

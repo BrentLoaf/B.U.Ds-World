@@ -26,6 +26,9 @@ const SETTINGS = path.join(DATA, 'settings.json');
 const settings = (() => { try { return JSON.parse(fs.readFileSync(SETTINGS, 'utf8')); } catch { return {}; } })();
 const saveSettings = () => { fs.writeFileSync(SETTINGS + '.tmp', JSON.stringify(settings, null, 2)); fs.renameSync(SETTINGS + '.tmp', SETTINGS); };
 const backupDir = () => settings.backupDir || DATA;
+const freeBytes = (dir) => { try { const f = fs.statfsSync(dir); return f.bavail * f.bsize; } catch { return Infinity; } };
+const GB = (b) => (b / 1024 ** 3).toFixed(1);
+let needBytes = 0, folderWaiters = [], backupProblem = null, lastProblemNote = 0;
 const logFile = fs.createWriteStream(path.join(DATA, 'core.log'), { flags: 'a' });
 const log = (...a) => { const s = `[${new Date().toISOString()}] ${a.join(' ')}`; console.log(s); logFile.write(s + '\n'); };
 const VERSION = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'version.json'), 'utf8'));
@@ -127,6 +130,17 @@ async function startBrain() {
     let budget = vram ? vram / 2 : (+process.env.BUD_BUDGET_GB || 0.5) * 1024 ** 3;
     const eyeRes = +process.env.BUD_EYES || 256;
     log(`Graphics memory ${(vram / 1024 ** 3).toFixed(1)} GB -> brain budget ${(budget / 1024 ** 3).toFixed(2)} GB, eyes ${eyeRes}x${eyeRes}`);
+    // never grow a brain that can't be saved: check the backup drive has room first
+    {
+      const p0 = engine.planFor(budget, eyeRes);
+      needBytes = p0.N * (16 + engine.K * 8) * 1.02 + 64 * 1024 ** 2;
+      while (freeBytes(backupDir()) < needBytes) {
+        const dir = backupDir();
+        log(`Not enough space to save his brain in ${dir}: needs ${GB(needBytes)} GB, ${GB(freeBytes(dir))} GB free`);
+        setPhase('needFolder', `His brain needs about ${GB(needBytes)} GB to be saved, but ${dir} only has ${GB(freeBytes(dir))} GB free. Choose a folder on a drive with more space.`);
+        await new Promise((r) => folderWaiters.push(r));
+      }
+    }
     for (let tries = 0; tries < 8; tries++) {
       const plan = engine.planFor(budget, eyeRes);
       device.pushErrorScope('out-of-memory');
@@ -185,6 +199,7 @@ async function doBackupNow(why, dir) {
       if (free - have < store.bytes * 1.05 + 64 * 1024 ** 2) throw new Error(`not enough free space in ${dir} (needs ${(store.bytes / 1024 ** 3).toFixed(1)} GB)`); } catch (e) { if (/free space/.test(e.message)) throw e; }
     const r = await writeBackup(dir, store, meta, (f) => broadcast({ t: 'backup', busy: true, frac: f, why }));
     lastBackup = Date.now();
+    if (backupProblem) { backupProblem = null; broadcast({ t: 'backupProblem', problem: null }); }
     if (settings.brainAt !== backupPath(dir)) { settings.brainAt = backupPath(dir); saveSettings(); }
     if (dir === backupDir()) broadcast(backupInfo());
     log(`Backup done: ${(r.bytes / 1024 ** 3).toFixed(2)} GB in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
@@ -192,7 +207,11 @@ async function doBackupNow(why, dir) {
     return true;
   } catch (e) {
     log('Backup failed:', e.message);
+    const full = /ENOSPC|free space/i.test(e.message);
+    backupProblem = { dir, error: full ? `${dir} is full` : e.message };
     broadcast({ t: 'backup', busy: false, error: e.message });
+    broadcast({ t: 'backupProblem', problem: backupProblem });
+    if (Date.now() - lastProblemNote > 30 * 60_000) { lastProblemNote = Date.now(); notify("B.U.D's brain couldn't be saved", `${backupProblem.error}. Open his room and choose another folder.`); }
     return false;
   } finally { backupBusy = false; holdTicks = false; }
 }
@@ -201,8 +220,17 @@ async function shutdown(why) {
   if (shuttingDown) return;
   shuttingDown = true; paused = true;
   log(`Shutting down (${why})`);
+  const before = [phase, phaseText, phaseFrac];
   setPhase('stopping', 'Saving his brain, then shutting down', 0);
-  await doBackup('shutdown');
+  const ok = !store || !rt || await doBackup('shutdown');
+  if (!ok && !/SIG/.test(why)) {
+    log('Not shutting down: his brain could not be saved');
+    shuttingDown = false; paused = false;
+    setPhase(...before);
+    broadcast({ t: 'pause', paused });
+    broadcast({ t: 'backupProblem', problem: backupProblem, onShutdown: true });
+    return;
+  }
   broadcast({ t: 'phase', phase: 'off', text: 'B.U.D is shut down safely. His brain is backed up.' });
   setTimeout(() => process.exit(0), 300);
 }
@@ -212,11 +240,20 @@ async function shutdown(why) {
 async function moveBackup(dir) {
   dir = path.resolve(String(dir || '').trim());
   const say = (error, extra) => broadcast(backupInfo({ error, ...extra }));
-  if (!dir || !store) return say('No folder chosen');
+  if (!String(dir || '').trim()) return say('No folder chosen');
   const oldFile = backupPath(backupDir()), newFile = backupPath(dir);
-  if (path.resolve(oldFile).toLowerCase() === newFile.toLowerCase()) return say(null);
   try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, '.bud-test'), 'ok'); fs.unlinkSync(path.join(dir, '.bud-test')); }
   catch (e) { return say(`Can't write to ${dir}`); }
+  const need = store ? store.plan.N * (16 + store.K * 8) * 1.02 + 64 * 1024 ** 2 : needBytes;
+  if (need && freeBytes(dir) < need && !fs.existsSync(newFile)) return say(`${dir} only has ${GB(freeBytes(dir))} GB free; his brain needs about ${GB(need)} GB`);
+  if (!rt) { // no brain yet (or still growing): remember the folder; the first backup goes there
+    settings.backupDir = path.resolve(dir) === path.resolve(DATA) ? undefined : dir; saveSettings();
+    log(`His backups will be saved in ${dir}`);
+    say(null, { moved: true });
+    const w = folderWaiters; folderWaiters = []; w.forEach((r) => r());
+    return;
+  }
+  if (path.resolve(oldFile).toLowerCase() === newFile.toLowerCase()) return doBackup('manual');
   if (fs.existsSync(newFile)) {
     try { if (readHeader(newFile).seed !== store.seed) return say('That folder already has a different B.U.D brain in it. Move that file somewhere else first.'); }
     catch { return say('That folder already has a file called brain.bud. Move it somewhere else first.'); }
@@ -310,6 +347,7 @@ wss.on('connection', (ws) => {
   send(ws, { t: 'phase', phase, text: phaseText, frac: phaseFrac });
   send(ws, info());
   send(ws, backupInfo());
+  if (backupProblem) send(ws, { t: 'backupProblem', problem: backupProblem });
   send(ws, { t: 'pause', paused });
   send(ws, updateMsg());
   ws.on('message', (data, isBinary) => {
@@ -328,6 +366,8 @@ wss.on('connection', (ws) => {
 });
 
 function onMessage(ws, m) {
+  if (m.t === 'backupMove') return moveBackup(m.dir);
+  if (m.t === 'backupBrowse') return chooseFolder(backupDir()).then((d) => { if (d) moveBackup(d); else send(ws, backupInfo({ browsed: true })); });
   if (!rt || !body) { if (m.t === 'shutdown') shutdown('button'); return; }
   const live = phase === 'live' && !paused;
   switch (m.t) {

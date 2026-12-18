@@ -341,7 +341,7 @@ async function loop() {
     // hourly backup
     if (Date.now() - lastBackup > 3600_000 && lastBackup) doBackup('hourly');
     // world window closed?
-    if (!clients.size && !asking && Date.now() - lastWorldSeen > 5000 && isWin && phase !== 'off') {
+    if (!clients.size && !asking && Date.now() - lastWorldSeen > 5000 && isWin && phase !== 'off' && !process.env.BUD_HEADLESS) {
       asking = true;
       askOnClose(60).then((choice) => {
         log(`Window closed -> ${choice}`);

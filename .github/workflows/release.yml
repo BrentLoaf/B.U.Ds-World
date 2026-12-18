@@ -40,6 +40,29 @@ jobs:
           mkdir -p ../out/BUD/runtime
           mv BUD.exe ../out/BUD/
           cp "$(command -v node)" ../out/BUD/runtime/node.exe
+      - name: Smoke test (start a tiny brain on this machine)
+        shell: bash
+        env:
+          BUD_DATA: ${{ runner.temp }}/buddata
+          BUD_VRAM_GB: '0.04'
+          BUD_EYES: '64'
+          BUD_PRENATAL_STEPS: '60'
+          BUD_HEADLESS: '1'
+          BUD_PORT: '7777'
+        run: |
+          cd out/BUD
+          ./runtime/node.exe app/core/main.mjs --no-browser > ../smoke.log 2>&1 &
+          for i in $(seq 1 60); do
+            sleep 3
+            H=$(curl -s localhost:7777/api/health || true)
+            echo "$H"
+            case "$H" in *'"phase":"live"'*) OK=1; break;; esac
+          done
+          cat ../smoke.log
+          curl -s localhost:7777/ | head -c 200; echo
+          taskkill //F //IM node.exe || true
+          rm -rf "$BUD_DATA"
+          test "$OK" = 1
       - name: Zip
         shell: pwsh
         run: Compress-Archive -Path out/BUD -DestinationPath out/BUD-Windows.zip

@@ -74,3 +74,11 @@
 - brain/  : hot-swappable engine (wiring gen, step, plasticity, prenatal, motor readout, reflexes, body chemistry).
 - launcher/: BUD.exe (Node SEA) -> spawns runtime/node.exe core/main.mjs hidden, opens browser.
 - .github/workflows/release.yml : build Windows zip on windows runner, publish release.
+
+## Status (Dec 18)
+- Done: separate core (brain + body) with WebSocket link, VRAM auto-size, pause/mute/shut down,
+  single atomic backup (hourly, birth, before updates, on shutdown), restore tested,
+  one-click updates (hot-swap brain, reload world, core handover), yt-dlp TV, close-window popup,
+  sleep/wake notifications, real clock, pointer lock, pick up/put down, motor-driven body + voice,
+  caregiver avatar face, BUD.exe + GitHub Actions release with a Windows smoke test (v0.2.1).
+- Next: "growing up" wiring review + prenatal timing on real hardware, then learning.

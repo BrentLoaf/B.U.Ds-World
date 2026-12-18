@@ -54,6 +54,20 @@ if ($res -eq 'Yes') { 'pause' } elseif ($res -eq 'No') { 'keep' } elseif ($res -
   return ['pause', 'keep', 'shutdown'].includes(out) ? out : 'timeout';
 }
 
+// Native folder picker. Resolves the chosen folder, or '' if cancelled.
+export async function chooseFolder(start = '') {
+  if (!isWin) return '';
+  const esc = (t) => String(t).replace(/'/g, "''");
+  return ps(`
+Add-Type -AssemblyName System.Windows.Forms
+$o = New-Object Windows.Forms.Form; $o.TopMost = $true; $o.ShowInTaskbar = $false; $o.WindowState = 'Minimized'; $o.Show(); $o.Hide()
+$d = New-Object Windows.Forms.FolderBrowserDialog
+$d.Description = "Choose where B.U.D's brain backup is kept"
+$d.ShowNewFolderButton = $true
+if ('${esc(start)}' -ne '') { $d.SelectedPath = '${esc(start)}' }
+if ($d.ShowDialog($o) -eq 'OK') { $d.SelectedPath }`, 10 * 60 * 1000);
+}
+
 export function openBrowser(url) {
   if (isWin) spawn('cmd', ['/c', 'start', '', url], { detached: true, windowsHide: true }).unref();
   else console.log(`Open ${url} in your browser`);

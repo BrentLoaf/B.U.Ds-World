@@ -177,3 +177,10 @@ body.locked #help { opacity: 0.55; }
   #clock { font-size: 12px; }
   .chip.btn { padding: 5px 9px; font-size: 12px; }
 }
+
+#backupBox { display: grid; gap: 6px; margin: 4px 0 10px; font-size: 13px; }
+#backupBox .row { display: flex; gap: 6px; flex-wrap: wrap; }
+#backupBox button { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(255,255,255,0.08); color: inherit; cursor: pointer; font: inherit; }
+#backupBox button:disabled { opacity: 0.5; cursor: default; }
+#backupBox input { flex: 1; min-width: 140px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0,0,0,0.25); color: inherit; font: inherit; }
+#backupWhere { word-break: break-all; }

@@ -28,13 +28,13 @@ export function buildBud(scene, world, mats) {
     foot.scale.set(1, 0.9, 0.8); foot.position.set(s * 0.085, 0.07, 0.2); torso.add(foot);
   }
   // arms
-  const arms = [];
+  const arms = [], hands = [];
   for (const s of [-1, 1]) {
     const pivot = new THREE.Group(); pivot.position.set(s * 0.15, 0.27, 0); torso.add(pivot);
     const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.11, 8, 16), skin);
     arm.position.set(s * 0.02, -0.08, 0.02); arm.rotation.z = s * 0.35; pivot.add(arm);
     const hand = new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12), accent); hand.position.set(s * 0.05, -0.16, 0.04); pivot.add(hand);
-    arms.push(pivot);
+    arms.push(pivot); hands.push(hand);
   }
 
   // head
@@ -198,6 +198,8 @@ export function buildBud(scene, world, mats) {
   return {
     root, head, eyeCam, eyeCams, body, state, update, orientToward, setCarried, carryTo,
     headPosition() { return head.getWorldPosition(headWorld); },
+    hands, // [left, right] hand meshes (for touch and gripping)
+    handClosed(i) { const m = state.motor; return m && !state.asleep ? lim(i ? m.handR : m.handL) : 0; },
     meshes: [skull, face, belly, bib],
   };
 }

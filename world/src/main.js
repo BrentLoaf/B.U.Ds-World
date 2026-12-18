@@ -124,7 +124,25 @@ function showPhase() {
 link.on('phase', showPhase);
 showPhase();
 link.on('notify', (m) => toast(m.text));
-link.on('backup', (m) => { if (m.error) toast(`Backup failed: ${m.error}`); });
+link.on('backup', (m) => {
+  if (m.error) toast(`Backup failed: ${m.error}`);
+  $('btnBackupNow').disabled = !!m.busy;
+  if (m.busy) $('btnBackupNow').textContent = `Saving ${Math.round((m.frac || 0) * 100)}%`; else $('btnBackupNow').textContent = 'Back up now';
+});
+let backupMoving = false;
+link.on('backupInfo', (m) => {
+  const when = m.at ? new Date(m.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'not yet';
+  $('backupWhere').textContent = m.moving ? `Moving to ${m.moving}…` : `${m.file} · last saved ${when}`;
+  $('backupDirInput').value ||= m.dir || '';
+  if (m.moving) { backupMoving = true; $('btnBackupMove').disabled = true; return; }
+  if (m.error) toast(m.error);
+  if (m.browsed) $('backupManual').classList.remove('hidden'); // no folder picker (or cancelled): type it instead
+  if (m.moved) { toast(`His backup now lives in ${m.dir}`); $('backupManual').classList.add('hidden'); }
+  if (backupMoving && !m.moving) { backupMoving = false; $('btnBackupMove').disabled = false; }
+});
+$('btnBackupMove').onclick = () => { if (document.pointerLockElement) document.exitPointerLock(); link.send({ t: 'backupBrowse' }); toast('Choose a folder in the window that opened (it may be behind your browser)'); };
+$('btnBackupGo').onclick = () => { const d = $('backupDirInput').value.trim(); if (d) link.send({ t: 'backupMove', dir: d }); };
+$('btnBackupNow').onclick = () => link.send({ t: 'backupNow' });
 
 // ---------- updates ----------
 let updateHidden = false;
@@ -471,6 +489,54 @@ const perf = { n: 0, t: 0, worst: 0, sent: -1, stuckT: 0, lastPos: null,
       this.n = 0; this.t = 0; this.worst = 0;
     }
   } };
+// ---------- his hands: feel toys and grip them ----------
+// A toy touching his palm is felt (and triggers his newborn grasp reflex). If his hand is
+// closed while a light toy is in it, he holds it until his hand opens or it's pulled away.
+const grip = { held: [null, null], feelT: [0, 0], holdT: [0, 0] };
+const handPos = [new THREE.Vector3(), new THREE.Vector3()], gTmp = new THREE.Vector3();
+const TEST_GRIP = new URLSearchParams(location.search).has('testgrip');
+let testT = 4;
+function updateGrip(dt) {
+  if (TEST_GRIP && link.live()) {
+    testT -= dt;
+    const t = room.toys.find(t => t.body.mass <= 0.8 && !grip.held.includes(t));
+    if (testT < 0 && testT > -0.1 && t) { bud.hands[0].getWorldPosition(gTmp); t.body.position.set(gTmp.x, gTmp.y + 0.05, gTmp.z); t.body.velocity.set(0, 0, 0); t.body.wakeUp(); }
+    if (testT < -8 && testT > -8.1) link.send({ t: 'log', msg: `test: holding ${grip.held.map(h => h?.name || '-').join(', ')}` });
+  }
+  for (let i = 0; i < 2; i++) {
+    bud.hands[i].getWorldPosition(handPos[i]);
+    grip.feelT[i] -= dt; grip.holdT[i] -= dt;
+    const hp = handPos[i], closed = bud.handClosed(i);
+    let toy = grip.held[i];
+    if (toy) {
+      const b = toy.body;
+      const gone = player.held === toy;
+      gTmp.set(b.position.x - hp.x, b.position.y - hp.y, b.position.z - hp.z);
+      if (gone || closed < 0.1 || bud.state.asleep || gTmp.length() > 0.45) { // lets go
+        b.angularDamping = 0.15; grip.held[i] = null; continue;
+      }
+      // follow the hand with a spring (still collides with things)
+      const r = Math.min(0.08, b.boundingRadius * 0.6);
+      const tx = hp.x, ty = hp.y - r * 0.5, tz = hp.z;
+      b.wakeUp();
+      b.velocity.set((tx - b.position.x) * 16, (ty - b.position.y) * 16, (tz - b.position.z) * 16);
+      b.angularVelocity.scale(0.85, b.angularVelocity);
+      if (grip.holdT[i] < 0) { grip.holdT[i] = 0.5; link.send({ t: 'touch', s: 0.25, part: 4 + i }); }
+      continue;
+    }
+    // nearest toy surface to the palm
+    let best = null, bestD = 0.07;
+    for (const t of room.toys) {
+      if (t === player.held || grip.held.includes(t)) continue;
+      const b = t.body, d = Math.hypot(b.position.x - hp.x, b.position.y - hp.y, b.position.z - hp.z) - Math.min(b.boundingRadius, 0.25);
+      if (d < bestD) { bestD = d; best = t; }
+    }
+    if (!best) continue;
+    if (grip.feelT[i] < 0) { grip.feelT[i] = 0.4; link.send({ t: 'touch', s: 0.5, part: 4 + i }); } // felt -> grasp reflex
+    if (closed > 0.35 && best.body.mass <= 0.8) { grip.held[i] = best; if (TEST_GRIP) link.send({ t: 'log', msg: `test: gripped ${best.name} with hand ${i}` }); best.body.angularDamping = 0.9; link.send({ t: 'new', s: 0.3 }); }
+  }
+}
+
 // one error must never freeze the room: report it to the core log and keep going
 const reported = new Set();
 function report(e) {
@@ -491,6 +557,7 @@ function frameBody() {
   t += dt;
 
   player.update(dt);
+  updateGrip(dt);
   world.step(1 / 60, dt, 10);
   for (const toy of room.toys) { toy.mesh.position.copy(toy.body.position); toy.mesh.quaternion.copy(toy.body.quaternion); }
 

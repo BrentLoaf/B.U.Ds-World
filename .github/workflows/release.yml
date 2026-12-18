@@ -33,8 +33,9 @@ jobs:
           cd launcher
           node --experimental-sea-config sea-config.json
           cp "$(command -v node)" BUD.exe
-          npx --yes rcedit@4 BUD.exe --set-icon bud.ico --set-version-string ProductName "B.U.D" --set-version-string FileDescription "B.U.D's World"
-          npx --yes postject@1.0.0-alpha.6 BUD.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
+          npm i --no-save rcedit@4 postject@1.0.0-alpha.6
+          node set-icon.mjs BUD.exe
+          npx postject BUD.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
           node gui-subsystem.cjs BUD.exe
           mkdir -p ../out/BUD/runtime
           mv BUD.exe ../out/BUD/

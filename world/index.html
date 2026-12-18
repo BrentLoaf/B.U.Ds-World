@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>B.U.D</title>
+<link rel="icon" href="/favicon.svg" />
+<script src="https://bash.tv/bash/v1.js" data-safe-area></script>
+<link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="crosshair"></div>
+<div id="hoverTip"></div>
+<div id="caption"></div>
+<div id="toast"></div>
+
+<div id="topbar">
+  <div id="clock" class="chip"><span id="clockTime">--:--</span><span id="budState" class="dim"></span></div>
+  <div id="topBtns">
+    <button id="btnPause" class="chip btn" title="Pause his brain and body">Pause</button>
+    <button id="btnMute" class="chip btn" title="Mute his voice for you (he still talks)">Mute</button>
+    <button id="btnStop" class="chip btn danger" title="Back up his brain and shut everything down">Shut down</button>
+  </div>
+</div>
+<div id="phaseCard" class="hidden"><b id="phaseText"></b><div class="bar"><i id="phaseBar"></i></div><span id="phaseSub" class="dim"></span></div>
+<div id="updateBar" class="hidden"><span id="updateText"></span><button id="updateGo">Install</button><button id="updateLater" class="ghost">Later</button></div>
+<div id="confirmStop" class="modal hidden"><div class="card">
+  <h3>Shut B.U.D down?</h3>
+  <p>His brain is backed up first, then his brain and the app stop. Start BUD.exe again to wake him.</p>
+  <div class="row"><button id="stopNo" class="ghost">Cancel</button><button id="stopYes" class="danger">Back up and shut down</button></div>
+</div></div>
+<div id="pausedCard" class="hidden">Paused · his brain and body are frozen</div>
+
+<div id="help" class="chip desktop-only">Click to look around (<b>Esc</b> frees the mouse) · WASD move · Click toys to grab · Click B.U.D to pat, <b>E</b> to pick him up · Hold <b>V</b> to talk</div>
+
+<!-- mobile controls -->
+<div id="joystick" class="touch-only"><div id="stick"></div></div>
+<div id="touchActions" class="touch-only">
+  <button id="btnJump" class="round">Jump</button>
+  <button id="btnDrop" class="round hidden">Drop</button>
+  <button id="btnCarry" class="round hidden">Pick up</button>
+</div>
+
+<nav id="toolbar">
+  <button id="btnTalk" data-tip="Hold to talk"><span class="ic">🎙</span><span>Talk</span></button>
+  <button id="btnSay"><span class="ic">💬</span><span>Say</span></button>
+  <button id="btnTV"><span class="ic">📺</span><span>TV</span></button>
+  <button id="btnBody"><span class="ic">🧪</span><span>Body</span></button>
+  <button id="btnVoice"><span class="ic">〰</span><span>Voice box</span></button>
+  <button id="btnBrain"><span class="ic">🧠</span><span>Brain</span></button>
+</nav>
+
+<form id="sayBox" class="hidden" autocomplete="off">
+  <input id="sayInput" placeholder="Say something to B.U.D…" maxlength="200" />
+  <button type="submit">Say</button>
+</form>
+
+<!-- TV computer -->
+<section id="tvPanel" class="panel hidden">
+  <header><h3>TV</h3><button class="close" data-close="tvPanel">✕</button></header>
+  <div class="tabs" id="tvTabs">
+    <button data-tab="channels" class="on">Channels</button>
+    <button data-tab="video">Video</button>
+    <button data-tab="screen">Screen</button>
+    <button data-tab="camera">Camera</button>
+  </div>
+  <div class="tab" data-tab="channels">
+    <div class="grid2" id="channelList"></div>
+  </div>
+  <div class="tab hidden" data-tab="video">
+    <label class="filebtn">Open a video file<input type="file" id="videoFile" accept="video/*,audio/*" /></label>
+    <div class="row"><input id="videoUrl" placeholder="Paste a YouTube or video link" /><button id="videoUrlGo">Play</button></div>
+    <div class="row" id="videoControls">
+      <button id="vPlay">Pause</button>
+      <input type="range" id="vSeek" min="0" max="1000" value="0" />
+    </div>
+  </div>
+  <div class="tab hidden" data-tab="screen">
+    <p class="dim">Share a browser tab or window, like a show playing in another tab, and it appears on the TV.</p>
+    <button id="screenGo" class="wide">Share screen</button>
+  </div>
+  <div class="tab hidden" data-tab="camera">
+    <button id="camGo" class="wide">Show my camera</button>
+  </div>
+  <div class="row footer">
+    <span class="dim">Volume</span><input type="range" id="tvVol" min="0" max="1" step="0.01" value="0.7" />
+    <button id="tvPower">Turn off</button>
+  </div>
+  <p id="tvMsg" class="msg"></p>
+</section>
+
+<!-- Body / hormones -->
+<section id="bodyPanel" class="panel hidden">
+  <header><h3>B.U.D's body</h3><button class="close" data-close="bodyPanel">✕</button></header>
+  <div class="row">
+    <button id="feedBtn">Give bottle</button>
+    <button id="lightBtn">Lights off</button>
+    <button id="cuddleBtn">Cuddle</button>
+  </div>
+  <div id="vitals"></div>
+  <div id="hormoneList"></div>
+</section>
+
+<!-- Voice box -->
+<section id="voicePanel" class="panel hidden">
+  <header><h3>Voice box</h3><button class="close" data-close="voicePanel">✕</button></header>
+  <canvas id="tractCanvas" width="560" height="300"></canvas>
+  <p class="dim">B.U.D moves his own voice box: his brain controls his breath, pitch, jaw, lips and tongue. You can watch it here.</p>
+  <div id="voiceReadout" class="readout"></div>
+</section>
+
+<!-- Brain viewer -->
+<section id="brainView" class="hidden">
+  <div id="brainStage"><canvas id="brainCanvas"></canvas><canvas id="brainGpu"></canvas></div>
+  <div id="brainLoading" class="hidden"><div class="ldbox"><b id="ldText">Building brain</b><div class="bar"><i id="ldBar"></i></div><span class="dim" id="ldSub"></span></div></div>
+  <div id="brainTop">
+    <button class="close big" data-close="brainView">✕</button>
+    <div class="chip" id="brainStats"></div>
+  </div>
+  <aside id="brainSide">
+    <p class="dim" id="sizeNote"></p>
+    <div id="regionInfo"></div>
+    <div class="senses">
+      <figure><canvas id="eyeCanvas" width="128" height="64"></canvas><figcaption>Left eye · Right eye</figcaption></figure>
+      <figure><canvas id="earCanvas" width="128" height="64"></canvas><figcaption>Ears</figcaption></figure>
+    </div>
+    <div id="regionList"></div>
+  </aside>
+</section>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

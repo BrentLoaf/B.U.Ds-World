@@ -1,0 +1,52 @@
+# Builds B.U.D for Windows and publishes a GitHub release.
+# Runs when you push a tag like v0.3.0 (or by hand from the Actions tab).
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag, like v0.3.0'
+        required: true
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Pick the version
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=$TAG" >> $GITHUB_ENV
+      - run: npm ci
+      - name: Package the app
+        run: node scripts/package.mjs ${{ env.TAG }}
+      - name: Build BUD.exe
+        shell: bash
+        run: |
+          cd launcher
+          node --experimental-sea-config sea-config.json
+          cp "$(command -v node)" BUD.exe
+          npx --yes rcedit@4 BUD.exe --set-icon bud.ico --set-version-string ProductName "B.U.D" --set-version-string FileDescription "B.U.D's World"
+          npx --yes postject@1.0.0-alpha.6 BUD.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
+          node gui-subsystem.cjs BUD.exe
+          mkdir -p ../out/BUD/runtime
+          mv BUD.exe ../out/BUD/
+          cp "$(command -v node)" ../out/BUD/runtime/node.exe
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path out/BUD -DestinationPath out/BUD-Windows.zip
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: B.U.D ${{ env.TAG }}
+          files: |
+            out/BUD-Windows.zip
+            out/bud-app.tar.gz

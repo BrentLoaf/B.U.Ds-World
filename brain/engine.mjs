@@ -1,0 +1,376 @@
+// B.U.D's brain engine. Hot-swappable: the core keeps the GPU buffers ("store")
+// and can load a new version of this file while B.U.D keeps running.
+import { Worker } from 'node:worker_threads';
+import { REGIONS, R, RI, KIND, planCounts, MC, POOL_BASE, MOTOR_CHANNELS, TOUCH_PARTS, COCHLEA_PER, positionOf } from './brainmap.mjs';
+import { buildTables } from './wiring.mjs';
+import { STEP_WGSL, PRUNE_WGSL, GATHER_WGSL } from './shaders.mjs';
+import { createReflexes } from './reflexes.mjs';
+
+export const ENGINE_VERSION = 1;
+export const K = 128;
+export const STEP_DT = 1 / 40;           // one step = 25 ms of brain time
+export const PRENATAL_STEPS = +(process.env.BUD_PRENATAL_STEPS || 90000); // ~37 minutes of brain time before birth
+export const BYTES_PER_NEURON = K * 8 + 16 + 0.25;
+const GPU = () => globalThis.GPUBufferUsage;
+
+export function planFor(budgetBytes, eyeRes) {
+  return planCounts(Math.floor(budgetBytes / BYTES_PER_NEURON), eyeRes);
+}
+
+// ---------------- allocation (owned by the core, survives engine swaps) ----------------
+export function allocate(device, plan, seed, limits) {
+  const S = GPU();
+  const mk = (size, usage) => device.createBuffer({ size: Math.max(16, Math.ceil(size / 16) * 16), usage });
+  const N = plan.N;
+  const maxBind = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize, 1024 ** 3);
+  const chunkMax = Math.floor(maxBind / (K * 8) / 256) * 256;
+  const chunks = [];
+  for (let s = 0; s < N; s += chunkMax) {
+    const count = Math.min(chunkMax, N - s);
+    const wg = Math.ceil(count / 256), x = Math.min(wg, 65535), y = Math.ceil(wg / x);
+    const ubuf = mk(16, S.UNIFORM | S.COPY_DST);
+    device.queue.writeBuffer(ubuf, 0, new Uint32Array([s, count, x * 256, 0]));
+    chunks.push({ start: s, count, x, y, ubuf, buf: mk(count * K * 8, S.STORAGE | S.COPY_DST | S.COPY_SRC) });
+  }
+  const words = Math.ceil(N / 32);
+  const store = {
+    device, plan, seed, K, chunks, words,
+    state: mk(N * 16, S.STORAGE | S.COPY_DST | S.COPY_SRC),
+    spikes: [mk(words * 4, S.STORAGE | S.COPY_DST), mk(words * 4, S.STORAGE | S.COPY_DST)],
+    cnts: [mk(256, S.STORAGE | S.COPY_DST), mk(256, S.STORAGE | S.COPY_DST)],
+    acc: mk(256, S.STORAGE | S.COPY_DST | S.COPY_SRC),
+    sensLen: plan.counts[RI.retina] + 64 + TOUCH_PARTS,
+    g: mk(848, S.UNIFORM | S.COPY_DST),
+    prune: mk(16, S.UNIFORM | S.COPY_DST),
+    live: mk(16, S.STORAGE | S.COPY_DST | S.COPY_SRC),
+    carry: null, // JS-side state handed from engine to engine
+  };
+  store.sens = mk(store.sensLen * 4, S.STORAGE | S.COPY_DST);
+  store.bytes = N * K * 8 + N * 16 + words * 8;
+  return store;
+}
+
+// a plan read back from a backup's JSON header: restore its typed arrays
+export function revivePlan(p) {
+  return { ...p, start: Uint32Array.from(Array.isArray(p.start) ? p.start : Object.values(p.start)) };
+}
+
+export function initState(store) {
+  const N = store.plan.N, slice = 1 << 20, a = new Float32Array(slice * 4);
+  for (let k = 0; k < slice; k++) { a[k * 4] = 0; a[k * 4 + 1] = 0.05; a[k * 4 + 2] = 0; a[k * 4 + 3] = 1; }
+  for (let s = 0; s < N; s += slice) store.device.queue.writeBuffer(store.state, s * 16, a, 0, Math.min(slice, N - s) * 4);
+}
+
+// Build the newborn wiring with worker threads, streaming into GPU memory.
+export async function wire(store, onProgress, threads = 4) {
+  const { plan, seed, device } = store;
+  const per = 32768;
+  const jobs = [];
+  for (const ch of store.chunks) for (let s = ch.start; s < ch.start + ch.count; s += per) jobs.push({ ch, first: s, count: Math.min(per, ch.start + ch.count - s) });
+  let next = 0, done = 0;
+  const workers = Array.from({ length: Math.max(1, threads) }, () => new Worker(new URL('./wireworker.mjs', import.meta.url), { workerData: { plan, K, seed } }));
+  await Promise.all(workers.map(w => new Promise((resolve, reject) => {
+    const give = () => {
+      if (next >= jobs.length) { resolve(); return; }
+      const id = next++; w.postMessage({ id, first: jobs[id].first, count: jobs[id].count });
+    };
+    w.on('message', (m) => {
+      const job = jobs[m.id];
+      device.queue.writeBuffer(job.ch.buf, (m.first - job.ch.start) * K * 8, m.out);
+      done++; if (done % 8 === 0 || done === jobs.length) onProgress?.(done / jobs.length);
+      give();
+    });
+    w.on('error', reject);
+    give();
+  })));
+  await Promise.all(workers.map(w => w.terminate()));
+  await device.queue.onSubmittedWorkDone();
+}
+
+// ---------------- runtime ----------------
+// carry: plain JS state from a previous engine (or a backup)
+export function attach(store, carry = {}) {
+  const { device, plan } = store;
+  const S = GPU();
+  const N = plan.N, start = plan.start, counts = plan.counts;
+  const tables = buildTables(plan, K);
+
+  // per-region weight caps for learning (3x the strongest initial excitatory mean)
+  const cap = new Float32Array(32);
+  for (const [key, entries] of tables) {
+    const r = +key.split(':')[0];
+    for (const e of entries) if (e.w > 0) cap[r] = Math.max(cap[r], e.w * 3);
+  }
+
+  const mod = (code) => device.createShaderModule({ code });
+  const stepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(STEP_WGSL), entryPoint: 'main' } });
+  const prunePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(PRUNE_WGSL), entryPoint: 'main' } });
+  const stepBG = store.chunks.map(ch => [0, 1].map(p => device.createBindGroup({ layout: stepPipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
+    { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.state } },
+    { binding: 4, resource: { buffer: store.spikes[p] } }, { binding: 5, resource: { buffer: store.spikes[1 - p] } },
+    { binding: 6, resource: { buffer: store.cnts[p] } }, { binding: 7, resource: { buffer: store.cnts[1 - p] } },
+    { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } }] })));
+  const pruneBG = store.chunks.map(ch => device.createBindGroup({ layout: prunePipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
+    { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.live } }, { binding: 4, resource: { buffer: store.prune } }] }));
+
+  // uniforms
+  const gU = new Uint32Array(212), gF = new Float32Array(gU.buffer);
+  const retinaCount = counts[RI.retina];
+  gU.set([0, store.seed, K, R, start[RI.retina], retinaCount, start[RI.cochlea], counts[RI.cochlea],
+    retinaCount, retinaCount + 64, RI.motor, RI.vpl, 1, COCHLEA_PER, 0, 0]);
+  const kinds = new Uint32Array(32); REGIONS.forEach((r, i) => { kinds[i] = KIND[r.kind]; });
+  const bias = new Float32Array(32), ext = new Float32Array(32);
+  // the uniform struct is 848 bytes: [16 u32][4 f32][bias 32][ext 32][cap 32][starts 32][grid 32][kinds 32] = 212 words
+  // (bias at 20, ext at 52, cap at 84, starts at 116, grid at 148, kinds at 180)
+  const OFF = { bias: 20, ext: 52, cap: 84, starts: 116, grid: 148, kinds: 180 };
+  gU.fill(0, 16);
+  gF.set([0.004, 0.0042, 0.05, 0.05], 16);
+  gF.set(cap, OFF.cap); gU.set(start, OFF.starts); gU.set(plan.grid, OFF.grid); gU.set(kinds, OFF.kinds);
+
+  // ---- JS-side state (carried across engine swaps and saved in backups) ----
+  const { reflex: reflexSaved, ...rest } = carry || {};
+  const C = Object.assign({ step: 0, prenatal: 0, born: false, V: 0, liveSyn: N * K, lastPrune: 0, births: 0 }, rest);
+  const reflex = createReflexes(reflexSaved);
+  const sens = new Float32Array(store.sensLen);
+  const eyeRes = plan.eyeRes, P = eyeRes * eyeRes;
+  const prevEye = [new Float32Array(P), new Float32Array(P)];
+  const touch = new Float32Array(TOUCH_PARTS);
+  const input = { cochlea: new Float32Array(64), touch, eyesAt: 0 };
+
+  // readback
+  const accRead = device.createBuffer({ size: 256, usage: S.MAP_READ | S.COPY_DST });
+  let accBusy = false;
+  const regionRate = new Float32Array(R), poolRate = new Float32Array(MC * 2);
+  let accSteps = 0;
+  const motor = Object.fromEntries(MOTOR_CHANNELS.map(m => [m[0], 0]));
+  const motorRaw = new Float32Array(MC);
+  let parity = 0, inflight = 0, stepsDone = 0, statT = 0, stepsPerSec = 0, spikesPerSec = 0, spikeSum = 0;
+
+  // ---- viewer sample ----
+  let sample = null;
+  function makeSample(S_ = 150000) {
+    const target = Math.min(N, S_);
+    const per = counts.map(c => Math.min(c, Math.max(600, Math.round(c / N * target))));
+    const total = per.reduce((a, b) => a + b, 0);
+    const idx = new Uint32Array(total), pos = new Float32Array(total * 3), reg = new Uint8Array(total);
+    let k = 0;
+    for (let r = 0; r < R; r++) for (let q = 0; q < per[r]; q++) {
+      const j = Math.floor((q + 0.5) * counts[r] / per[r]);
+      idx[k] = start[r] + j; reg[k] = r; pos.set(positionOf(plan, r, j), k * 3); k++;
+    }
+    const idxBuf = device.createBuffer({ size: idx.byteLength, usage: S.STORAGE | S.COPY_DST });
+    device.queue.writeBuffer(idxBuf, 0, idx);
+    const outBytes = Math.ceil(total / 4) * 4;
+    const outBuf = device.createBuffer({ size: Math.max(16, outBytes), usage: S.STORAGE | S.COPY_SRC });
+    const readBuf = device.createBuffer({ size: Math.max(16, outBytes), usage: S.MAP_READ | S.COPY_DST });
+    const pipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(GATHER_WGSL), entryPoint: 'main' } });
+    const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: idxBuf } }, { binding: 1, resource: { buffer: store.state } }, { binding: 2, resource: { buffer: outBuf } }] });
+    sample = { total, pos, reg, idxBuf, outBuf, readBuf, pipe, bg, busy: false, outBytes };
+    return sample;
+  }
+
+  // ---- inputs per region (spontaneous activity, arousal, body signals) ----
+  function regionInputs(d) {
+    const ar = d.arousal, slow = d.asleep ? Math.max(0, Math.sin(C.step * STEP_DT * Math.PI * 2 * 0.9)) ** 3 : 1;
+    for (let r = 0; r < R; r++) {
+      const g = REGIONS[r].group;
+      let b = 0.03 * ar;
+      if (REGIONS[r].kind === 'cortex' && d.asleep) b *= 2.5 * slow; // slow waves in sleep
+      if (g === 'Thalamus') b = 0.01 + 0.015 * ar;
+      bias[r] = b; ext[r] = 0;
+    }
+    bias[RI.brainstem] = 0.02 + 0.03 * ar;
+    bias[RI.hypothalamus] = 0.01 + 0.04 * (d.hunger + d.melatonin) * 0.5;
+    bias[RI.amygdala] = 0.004 + 0.06 * d.fear + 0.02 * d.face;
+    bias[RI.md] += 0.03 * d.face; // pulvinar face route
+    bias[RI.insula] = 0.004 + 0.03 * d.hunger;
+    bias[RI.hippocampus] = d.asleep ? 0.02 * (0.5 + 0.5 * Math.sin(C.step * STEP_DT * 9)) : 0.006 + 0.01 * ar;
+    bias[RI.basal] = 0.004 + 0.012 * d.dopamine;
+    bias[RI.retina] = 0; bias[RI.cochlea] = 0;
+  }
+
+  // ---- senses from the world ----
+  function setEyes(left, right, res) {
+    if (res !== eyeRes) return; // world will resize to match
+    [left, right].forEach((img, e) => {
+      const o = e * 2 * P, prev = prevEye[e];
+      for (let p = 0; p < P; p++) {
+        const l = img[p] / 255, dl = l - prev[p];
+        sens[o + p] = 0.12 * l + 2.0 * Math.max(0, dl);            // ON cells
+        sens[o + P + p] = 0.1 * (1 - l) + 2.0 * Math.max(0, -dl);  // OFF cells
+        prev[p] = l;
+      }
+    });
+    reflex.see(left, res);
+    input.eyesAt = C.step;
+  }
+
+  // ---- prenatal practice: retinal waves, cochlear bursts, twitches ----
+  const waves = [0, 1].map(() => ({ x: Math.random(), y: Math.random(), dx: 0, dy: 0, t: 0 }));
+  function prenatalSenses() {
+    for (let e = 0; e < 2; e++) {
+      const w = waves[e];
+      w.t -= STEP_DT;
+      if (w.t <= 0) { w.x = Math.random(); w.y = Math.random(); const a = Math.random() * 6.283; w.dx = Math.cos(a) * 0.35; w.dy = Math.sin(a) * 0.35; w.t = 1.5 + Math.random() * 3; }
+      w.x += w.dx * STEP_DT; w.y += w.dy * STEP_DT;
+      const o = e * 2 * P, rad = 0.12;
+      for (let y = 0; y < eyeRes; y++) for (let x = 0; x < eyeRes; x++) {
+        const d2 = ((x + 0.5) / eyeRes - w.x) ** 2 + ((y + 0.5) / eyeRes - w.y) ** 2;
+        const a = d2 < rad * rad * 4 ? Math.exp(-d2 / (rad * rad)) * 1.3 : 0;
+        sens[o + y * eyeRes + x] = a; sens[o + P + y * eyeRes + x] = a * 0.6;
+      }
+    }
+    const co = retinaCount;
+    for (let b = 0; b < 64; b++) sens[co + b] *= 0.85;
+    if (Math.random() < 0.08) { const c = (Math.random() * 32) | 0, ear = Math.random() < 0.5 ? 0 : 32; for (let b = Math.max(0, c - 2); b < Math.min(32, c + 3); b++) sens[co + ear + b] = 2.5; }
+    for (let t = 0; t < TOUCH_PARTS; t++) sens[co + 64 + t] = Math.random() < 0.004 ? 1.5 : sens[co + 64 + t] * 0.8;
+  }
+
+  // ---- dopamine: reward-prediction error from the body ----
+  let lastWell = null;
+  function learningSignal(body) {
+    const h = body.h;
+    const well = (1 - h.ghrelin) * 0.3 + h.oxytocin * 0.4 + h.endorphins * 0.1 - body.pain * 0.8 - body.stress * 0.3;
+    const r = (lastWell == null ? 0 : (well - lastWell) * 40) + body.novelty * 0.05 + reflex.state.face * 0.02;
+    lastWell = well;
+    C.V += (r - C.V) * 0.01;
+    const rpe = r - C.V;
+    const tonic = 0.4 + h.dopamine;
+    return Math.max(0.1, Math.min(2.5, tonic * (1 + 4 * rpe)));
+  }
+
+  function encodeStep(enc, d, lr) {
+    C.step++;
+    regionInputs(d);
+    gU[0] = C.step;
+    gU[12] = 1; // learning is always on
+    gF[16] = 0.004 * lr; gF[17] = 0.0042 * lr; gF[18] = 0.05; gF[19] = 0.05;
+    gF.set(bias, OFF.bias); gF.set(ext, OFF.ext);
+    device.queue.writeBuffer(store.g, 0, gU);
+    enc.clearBuffer(store.spikes[1 - parity]); enc.clearBuffer(store.cnts[1 - parity]);
+    const pass = enc.beginComputePass();
+    pass.setPipeline(stepPipe);
+    store.chunks.forEach((ch, ci) => { pass.setBindGroup(0, stepBG[ci][parity]); pass.dispatchWorkgroups(ch.x, ch.y); });
+    pass.end();
+    parity = 1 - parity;
+    accSteps++;
+  }
+
+  function readAcc() {
+    if (accBusy) return;
+    accBusy = true;
+    const steps = accSteps; accSteps = 0;
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(store.acc, 0, accRead, 0, 256);
+    enc.clearBuffer(store.acc);
+    device.queue.submit([enc.finish()]);
+    accRead.mapAsync(globalThis.GPUMapMode.READ).then(() => {
+      const c = new Uint32Array(accRead.getMappedRange().slice(0)); accRead.unmap(); accBusy = false;
+      if (!steps) return;
+      let sum = 0;
+      for (let r = 0; r < R; r++) { const rate = c[r] / counts[r] / (steps * STEP_DT); regionRate[r] = regionRate[r] * 0.7 + rate * 0.3; sum += c[r]; }
+      spikeSum = sum / (steps * STEP_DT);
+      const motorN = counts[RI.motor] / 5 / (MC * 2);
+      for (let p = 0; p < MC * 2; p++) poolRate[p] = poolRate[p] * 0.6 + (c[POOL_BASE + p] / Math.max(1, motorN) / (steps * STEP_DT)) * 0.4;
+      for (let m = 0; m < MC; m++) {
+        const a = poolRate[m * 2], b = poolRate[m * 2 + 1];
+        motorRaw[m] = (a - b) / (a + b + 0.5);
+      }
+    }).catch(() => { accBusy = false; });
+  }
+
+  let pruneBusy = false;
+  function prune() {
+    if (pruneBusy) return;
+    pruneBusy = true;
+    device.queue.writeBuffer(store.prune, 0, new Float32Array([0.05, 0.01, 0, 0]));
+    const enc = device.createCommandEncoder();
+    enc.clearBuffer(store.live);
+    const pass = enc.beginComputePass(); pass.setPipeline(prunePipe);
+    store.chunks.forEach((ch, ci) => { pass.setBindGroup(0, pruneBG[ci]); pass.dispatchWorkgroups(ch.x, ch.y); });
+    pass.end();
+    const rb = device.createBuffer({ size: 16, usage: GPU().MAP_READ | GPU().COPY_DST });
+    enc.copyBufferToBuffer(store.live, 0, rb, 0, 16);
+    device.queue.submit([enc.finish()]);
+    rb.mapAsync(globalThis.GPUMapMode.READ).then(() => { C.liveSyn = new Uint32Array(rb.getMappedRange())[0]; rb.unmap(); rb.destroy(); pruneBusy = false; });
+  }
+
+  // ---- main tick: run as many steps as brain time allows ----
+  // mode: 'prenatal' (fast as possible), 'live' (real time), 'paused'
+  let acc = 0, readT = 0;
+  async function tick(dt, body, mode) {
+    if (mode === 'paused') return;
+    statT += dt;
+    if (statT >= 1) { stepsPerSec = stepsDone / statT; spikesPerSec = spikeSum; stepsDone = 0; statT = 0; }
+    if (inflight >= 2) return;
+    let n;
+    if (mode === 'prenatal') n = 8;
+    else { acc = Math.min(acc + dt, STEP_DT * 8); n = Math.floor(acc / STEP_DT); acc -= n * STEP_DT; }
+    if (!n) return;
+    const d = {
+      arousal: mode === 'prenatal' ? 0.3 : body.arousal(), asleep: mode === 'prenatal' || body.asleep,
+      hunger: body.h.ghrelin, fear: body.h.adrenaline, melatonin: body.h.melatonin, dopamine: body.h.dopamine,
+      face: reflex.state.face,
+    };
+    const lr = mode === 'prenatal' ? 1 : learningSignal(body);
+    for (let k = 0; k < n; k++) {
+      if (mode === 'prenatal') { prenatalSenses(); C.prenatal++; }
+      else {
+        sens.set(input.cochlea, retinaCount);
+        for (let t = 0; t < TOUCH_PARTS; t++) { sens[retinaCount + 64 + t] = touch[t]; touch[t] *= 0.9; }
+      }
+      device.queue.writeBuffer(store.sens, 0, sens);
+      const enc = device.createCommandEncoder();
+      encodeStep(enc, d, lr);
+      device.queue.submit([enc.finish()]);
+    }
+    inflight++;
+    device.queue.onSubmittedWorkDone().then(() => { inflight--; stepsDone += n; });
+    readT += dt;
+    if (readT > 0.05) { readT = 0; readAcc(); }
+    if (mode !== 'prenatal' && body.asleep && C.step - C.lastPrune > 1200) { C.lastPrune = C.step; prune(); }
+    if (mode === 'prenatal' && C.prenatal >= PRENATAL_STEPS && !C.born) { C.born = true; C.births++; }
+  }
+
+  // motor commands: learned/babbling cortex output + innate reflexes
+  function motorOut(body) {
+    const awake = !body.asleep;
+    MOTOR_CHANNELS.forEach((m, i) => { motor[m[0]] = motor[m[0]] * 0.7 + motorRaw[i] * 0.3; });
+    const out = {};
+    for (const m of MOTOR_CHANNELS) out[m[0]] = awake ? Math.max(-1, Math.min(1, motor[m[0]] * 2.5)) : 0;
+    return reflex.apply(out, body);
+  }
+
+  async function sampleActivity() {
+    if (!sample) makeSample();
+    if (sample.busy) return null;
+    sample.busy = true;
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass(); pass.setPipeline(sample.pipe); pass.setBindGroup(0, sample.bg);
+    pass.dispatchWorkgroups(Math.ceil(sample.total / 4 / 256)); pass.end();
+    enc.copyBufferToBuffer(sample.outBuf, 0, sample.readBuf, 0, sample.outBytes);
+    device.queue.submit([enc.finish()]);
+    await sample.readBuf.mapAsync(globalThis.GPUMapMode.READ);
+    const out = new Uint8Array(sample.readBuf.getMappedRange().slice(0, sample.total));
+    sample.readBuf.unmap(); sample.busy = false;
+    return out;
+  }
+
+  return {
+    version: ENGINE_VERSION, C, regionRate, input, reflex,
+    get stepsPerSec() { return stepsPerSec; }, get spikesPerSec() { return spikesPerSec; },
+    get prenatalFraction() { return Math.min(1, C.prenatal / PRENATAL_STEPS); },
+    tick, motorOut, setEyes, sampleActivity,
+    viewerSample() { if (!sample) makeSample(); return { pos: sample.pos, reg: sample.reg, total: sample.total }; },
+    touchPart(part, s) { touch[part] = Math.min(2, touch[part] + s); },
+    setCochlea(bands) { input.cochlea.set(bands.subarray ? bands.subarray(0, 64) : bands.slice(0, 64)); },
+    async idle() { while (inflight > 0) await new Promise(r => setTimeout(r, 2)); await device.queue.onSubmittedWorkDone(); },
+    detach() { // hand over to the next engine version
+      sample?.idxBuf.destroy(); sample?.outBuf.destroy(); sample?.readBuf.destroy(); accRead.destroy();
+      return { ...C, reflex: reflex.save() };
+    },
+  };
+}

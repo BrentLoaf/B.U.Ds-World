@@ -148,10 +148,16 @@ $('btnBackupNow').onclick = () => link.send({ t: 'backupNow' });
 let updateHidden = false;
 link.on('update', (m) => {
   const u = m.update;
+  const when = m.checked ? new Date(m.checked).toLocaleTimeString([], { timeStyle: 'short' }) : 'not yet';
+  $('updateWhere').textContent = u?.error ? `${u.error} · checked ${when}` : u ? `${u.name} is ready (you have ${m.current})` : `Up to date (${m.current || '?'}) · checked ${when}`;
+  $('btnUpdInstall').classList.toggle('hidden', !u || !!u.error);
+  $('btnUpdCheck').disabled = false; $('btnUpdCheck').textContent = 'Check now';
   if (!u || u.error) { $('updateBar').classList.add('hidden'); return; }
   $('updateText').textContent = `Update ready: ${u.name}`;
   if (!updateHidden) $('updateBar').classList.remove('hidden');
 });
+$('btnUpdCheck').onclick = () => { link.send({ t: 'checkUpdate' }); $('btnUpdCheck').disabled = true; $('btnUpdCheck').textContent = 'Checking…'; };
+$('btnUpdInstall').onclick = () => { link.send({ t: 'installUpdate' }); $('btnUpdInstall').disabled = true; };
 $('updateGo').onclick = () => { link.send({ t: 'installUpdate' }); $('updateGo').disabled = true; };
 $('updateLater').onclick = () => { updateHidden = true; $('updateBar').classList.add('hidden'); };
 link.on('updateStatus', (m) => {

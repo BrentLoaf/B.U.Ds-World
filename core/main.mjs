@@ -234,14 +234,18 @@ async function moveBackup(dir) {
 }
 
 // ---------------- updates ----------------
+let lastCheck = 0;
+const updateMsg = () => ({ t: 'update', current: VERSION.tag, checked: lastCheck ? new Date(lastCheck).toISOString() : null,
+  update: update && { tag: update.tag, name: update.name, notes: update.notes, error: update.error } });
 async function checkUpdate() {
   try {
     const rel = await latestRelease(DATA);
     if (rel.error) { update = { error: rel.error }; }
     else if (rel.tag && rel.tag !== VERSION.tag && rel.asset && rel.tag !== update?.installed) update = { tag: rel.tag, name: rel.name, notes: rel.notes, rel };
     else update = null;
-    broadcast({ t: 'update', update: update && { tag: update.tag, name: update.name, notes: update.notes, error: update.error } });
-  } catch (e) { log('Update check failed:', e.message); }
+    lastCheck = Date.now();
+    broadcast(updateMsg());
+  } catch (e) { log('Update check failed:', e.message); update = { error: `Couldn't reach GitHub (${e.message})` }; lastCheck = Date.now(); broadcast(updateMsg()); }
 }
 
 async function installUpdate() {
@@ -307,7 +311,7 @@ wss.on('connection', (ws) => {
   send(ws, info());
   send(ws, backupInfo());
   send(ws, { t: 'pause', paused });
-  if (update) send(ws, { t: 'update', update: { tag: update.tag, name: update.name, notes: update.notes, error: update.error } });
+  send(ws, updateMsg());
   ws.on('message', (data, isBinary) => {
     if (isBinary) {
       // eyes: [1][res lo][res hi][left res*res][right res*res]

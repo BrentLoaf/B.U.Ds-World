@@ -3,10 +3,10 @@
 import { Worker } from 'node:worker_threads';
 import { REGIONS, R, RI, KIND, planCounts, MC, POOL_BASE, MOTOR_CHANNELS, TOUCH_PARTS, COCHLEA_PER, positionOf } from './brainmap.mjs';
 import { buildTables } from './wiring.mjs';
-import { STEP_WGSL, STEP_PUSH_WGSL, PRUNE_WGSL, GATHER_WGSL, COMPACT_WGSL, ARGS_WGSL, PUSH_WGSL, DEG_WGSL, FILL_WGSL, MAX_SPIKES } from './shaders.mjs';
+import { STEP_WGSL, STEP_PUSH_WGSL, PRUNE_WGSL, GATHER_WGSL, COMPACT_WGSL, ARGS_WGSL, PUSH_WGSL, DEG_WGSL, FILL_WGSL, MAX_SPIKES, CONVERT_WGSL } from './shaders.mjs';
 import { createReflexes } from './reflexes.mjs';
 
-export const ENGINE_VERSION = 2; // 2: push mode (only neurons that fire do work)
+export const ENGINE_VERSION = 3; // 2: push mode (only neurons that fire do work). 3: dopamine learning, working memory, replay
 export const K = 128;
 export const STEP_DT = 1 / 40;           // one step = 25 ms of brain time
 export const PRENATAL_STEPS = +(process.env.BUD_PRENATAL_STEPS || 90000); // ~37 minutes of brain time before birth
@@ -89,6 +89,20 @@ export async function wire(store, onProgress, threads = 4) {
   await device.queue.onSubmittedWorkDone();
 }
 
+// ---------------- how each brain area learns ----------------
+// hebb: spike-timing learning (finding patterns in what it receives)
+// rl:   dopamine learning (keeping what led to good surprises)
+// slow: share of input that lingers (~1 s), which lets an area hold a thought (working memory)
+const LEARN_RULES = {
+  visual: [1, 0.2, 0.1], auditory: [1, 0.2, 0.15], somato: [1, 0.3, 0.1],
+  parietal: [1, 0.6, 0.3], temporal: [1, 0.6, 0.3], wernicke: [1, 0.8, 0.35], insula: [0.8, 0.8, 0.2], cingulate: [0.8, 1, 0.3],
+  pfc: [0.6, 1.5, 0.5], broca: [0.6, 1.5, 0.35], motor: [0.5, 1.5, 0.1],
+  basal: [0.2, 3, 0.1], cerebellum: [0.6, 0.3, 0.05], amygdala: [1.2, 2, 0.2],
+  hippocampus: [6, 0.5, 0.4], // fast, one-shot-like memory while awake
+  lgn: [0.3, 0.1, 0.05], mgn: [0.3, 0.1, 0.05], vpl: [0.3, 0.1, 0.05], vl: [0.3, 0.5, 0.05], md: [0.4, 0.8, 0.3],
+  hypothalamus: [0.2, 0.2, 0.1], brainstem: [0.2, 0.2, 0.05], retina: [0, 0, 0], cochlea: [0, 0, 0],
+};
+
 // ---------------- runtime ----------------
 // carry: plain JS state from a previous engine (or a backup)
 export function attach(store, carry = {}) {
@@ -105,6 +119,15 @@ export function attach(store, carry = {}) {
   }
 
   const mod = (code) => device.createShaderModule({ code });
+
+  // ---- learning state owned by this engine ----
+  const Lbuf = device.createBuffer({ size: 400, usage: S.UNIFORM | S.COPY_DST });
+  const Larr = new Float32Array(100);
+  const slowBuf = device.createBuffer({ size: Math.max(16, N * 4), usage: S.STORAGE | S.COPY_DST });
+  REGIONS.forEach((reg, r) => { const L = LEARN_RULES[reg.id] || [0.5, 0.5, 0.1]; Larr[4 + r] = L[0]; Larr[36 + r] = L[1]; Larr[68 + r] = L[2]; });
+  const hebbBase = Larr.slice(4, 36);
+  Larr[0] = 0; Larr[1] = 1; Larr[2] = 0.96;
+  device.queue.writeBuffer(Lbuf, 0, Larr);
   const stepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(STEP_WGSL), entryPoint: 'main' } });
   const prunePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(PRUNE_WGSL), entryPoint: 'main' } });
   const stepBG = store.chunks.map(ch => [0, 1].map(p => device.createBindGroup({ layout: stepPipe.getBindGroupLayout(0), entries: [
@@ -112,7 +135,8 @@ export function attach(store, carry = {}) {
     { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.state } },
     { binding: 4, resource: { buffer: store.spikes[p] } }, { binding: 5, resource: { buffer: store.spikes[1 - p] } },
     { binding: 6, resource: { buffer: store.cnts[p] } }, { binding: 7, resource: { buffer: store.cnts[1 - p] } },
-    { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } }] })));
+    { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } },
+    { binding: 11, resource: { buffer: Lbuf } }, { binding: 12, resource: { buffer: slowBuf } }] })));
   const pruneBG = store.chunks.map(ch => device.createBindGroup({ layout: prunePipe.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
     { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.live } }, { binding: 4, resource: { buffer: store.prune } }] }));
@@ -183,13 +207,14 @@ export function attach(store, carry = {}) {
     const pushBG = per.map(({ ch, offBuf, idxBuf }) => device.createBindGroup({ layout: pushPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } }, { binding: 2, resource: { buffer: ch.buf } },
       { binding: 3, resource: { buffer: store.state } }, { binding: 4, resource: { buffer: list } }, { binding: 5, resource: { buffer: offBuf } },
-      { binding: 6, resource: { buffer: idxBuf } }, { binding: 7, resource: { buffer: inp } }] }));
+      { binding: 6, resource: { buffer: idxBuf } }, { binding: 7, resource: { buffer: inp } }, { binding: 8, resource: { buffer: Lbuf } }] }));
     const stepBGp = store.chunks.map(ch => [0, 1].map(p => device.createBindGroup({ layout: stepPushPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
       { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.state } },
       { binding: 5, resource: { buffer: store.spikes[1 - p] } },
       { binding: 6, resource: { buffer: store.cnts[p] } }, { binding: 7, resource: { buffer: store.cnts[1 - p] } },
-      { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } }, { binding: 10, resource: { buffer: inp } }] })));
+      { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } }, { binding: 10, resource: { buffer: inp } },
+      { binding: 11, resource: { buffer: Lbuf } }, { binding: 12, resource: { buffer: slowBuf } }] })));
     const cw = Math.ceil(words / 256), cx = Math.min(cw, 65535), cy = Math.ceil(cw / cx);
     // in-flight steps already queued in pull mode don't touch inp, so it starts clean
     push = { list, args, compactBG, argsBG, pushBG, stepBGp, cx, cy };
@@ -214,7 +239,19 @@ export function attach(store, carry = {}) {
 
   // ---- JS-side state (carried across engine swaps and saved in backups) ----
   const { reflex: reflexSaved, ...rest } = carry || {};
-  const C = Object.assign({ step: 0, prenatal: 0, born: false, V: 0, liveSyn: N * K, lastPrune: 0, births: 0 }, rest);
+  const C = Object.assign({ step: 0, prenatal: 0, born: false, V: 0, liveSyn: N * K, lastPrune: 0, births: 0, wfmt: 1 }, rest);
+  // brains from before v3 keep plain 32-bit weights: upgrade them once, on the graphics card
+  if (C.wfmt !== 2) {
+    const convPipe = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code: CONVERT_WGSL }), entryPoint: 'main' } });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass(); pass.setPipeline(convPipe);
+    for (const ch of store.chunks) {
+      pass.setBindGroup(0, device.createBindGroup({ layout: convPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ch.ubuf } }, { binding: 1, resource: { buffer: ch.buf } }] }));
+      pass.dispatchWorkgroups(ch.x, ch.y);
+    }
+    pass.end(); device.queue.submit([enc.finish()]);
+    C.wfmt = 2;
+  }
   const reflex = createReflexes(reflexSaved);
   const sens = new Float32Array(store.sensLen);
   const eyeRes = plan.eyeRes, P = eyeRes * eyeRes;
@@ -270,7 +307,9 @@ export function attach(store, carry = {}) {
     bias[RI.amygdala] = 0.004 + 0.06 * d.fear + 0.02 * d.face;
     bias[RI.md] += 0.03 * d.face; // pulvinar face route
     bias[RI.insula] = 0.004 + 0.03 * d.hunger;
-    bias[RI.hippocampus] = d.asleep ? 0.02 * (0.5 + 0.5 * Math.sin(C.step * STEP_DT * 9)) : 0.006 + 0.01 * ar;
+    // sleep: sharp-wave ripples, short bursts (about every 1.5 s) that reactivate what was learned today
+    const ripple = d.asleep && (C.step % 60) < 4;
+    bias[RI.hippocampus] = d.asleep ? (ripple ? 0.12 : 0.01) : 0.006 + 0.01 * ar;
     bias[RI.basal] = 0.004 + 0.012 * d.dopamine;
     bias[RI.retina] = 0; bias[RI.cochlea] = 0;
   }
@@ -278,15 +317,17 @@ export function attach(store, carry = {}) {
   // ---- senses from the world ----
   function setEyes(left, right, res) {
     if (res !== eyeRes) return; // world will resize to match
+    let ch = 0;
     [left, right].forEach((img, e) => {
       const o = e * 2 * P, prev = prevEye[e];
       for (let p = 0; p < P; p++) {
         const l = img[p] / 255, dl = l - prev[p];
         sens[o + p] = 0.12 * l + 2.0 * Math.max(0, dl);            // ON cells
         sens[o + P + p] = 0.1 * (1 - l) + 2.0 * Math.max(0, -dl);  // OFF cells
-        prev[p] = l;
+        prev[p] = l; ch += Math.abs(dl);
       }
     });
+    input.change = (input.change || 0) * 0.5 + 0.5 * Math.min(1, ch / (2 * P) * 20);
     reflex.see(left, res);
     input.eyesAt = C.step;
   }
@@ -312,25 +353,40 @@ export function attach(store, carry = {}) {
     for (let t = 0; t < TOUCH_PARTS; t++) sens[co + 64 + t] = Math.random() < 0.004 ? 1.5 : sens[co + 64 + t] * 0.8;
   }
 
-  // ---- dopamine: reward-prediction error from the body ----
-  let lastWell = null;
-  function learningSignal(body) {
+  // ---- dopamine: reward prediction error (better or worse than expected) ----
+  // Reward comes from his body (fed, comforted, not hurting), from people (faces, voices,
+  // being held) and from curiosity (things that change or are new, which wears off as
+  // they become familiar). Only the SURPRISE part teaches: once something is expected,
+  // it no longer changes his brain much.
+  let lastWell = null, surpriseAvg = 0;
+  const learn = { M: 0, ach: 1, reward: 0, rpe: 0 };
+  function learningSignal(body, dt) {
     const h = body.h;
     const well = (1 - h.ghrelin) * 0.3 + h.oxytocin * 0.4 + h.endorphins * 0.1 - body.pain * 0.8 - body.stress * 0.3;
-    const r = (lastWell == null ? 0 : (well - lastWell) * 40) + body.novelty * 0.05 + reflex.state.face * 0.02;
+    const sur = input.change || 0; // how much his senses just changed
+    const surprise = Math.max(0, sur - surpriseAvg); surpriseAvg += (sur - surpriseAvg) * Math.min(1, dt * 0.2);
+    const r = (lastWell == null ? 0 : (well - lastWell) * 40) + body.novelty * 0.05 + reflex.state.face * 0.03
+      + (body.social || 0) * 0.03 + surprise * 0.5 + (input.testReward || 0); // testReward: only used by tests
     lastWell = well;
-    C.V += (r - C.V) * 0.01;
+    C.V += (r - C.V) * Math.min(1, dt * 0.3);
     const rpe = r - C.V;
-    const tonic = 0.4 + h.dopamine;
-    return Math.max(0.1, Math.min(2.5, tonic * (1 + 4 * rpe)));
+    learn.reward = r; learn.rpe = rpe;
+    learn.M = body.asleep ? 0 : Math.max(-1, Math.min(1, rpe * 2 * (0.6 + h.dopamine)));
+    // acetylcholine-like attention: new or surprising things are learned more strongly
+    learn.ach = body.asleep ? 0.6 : Math.max(0.4, Math.min(2, 0.7 + body.novelty + surprise * 3));
+    return learn;
   }
 
   function encodeStep(enc, d, lr) {
     C.step++;
+    Larr[0] = lr.M; Larr[1] = lr.ach;
+    // hippocampus learns fast while awake and mostly replays (rather than rewrites) in sleep
+    Larr[4 + RI.hippocampus] = hebbBase[RI.hippocampus] * (d.asleep ? 0.1 : 1);
+    device.queue.writeBuffer(Lbuf, 0, Larr);
     regionInputs(d);
     gU[0] = C.step;
     gU[12] = 1; // learning is always on
-    gF[16] = 0.004 * lr; gF[17] = 0.0042 * lr; gF[18] = 0.05; gF[19] = 0.05;
+    gF[16] = 0.004; gF[17] = 0.0042; gF[18] = 0.05; gF[19] = 0.05;
     gF.set(bias, OFF.bias); gF.set(ext, OFF.ext);
     device.queue.writeBuffer(store.g, 0, gU);
     enc.clearBuffer(store.spikes[1 - parity]); enc.clearBuffer(store.cnts[1 - parity]);
@@ -410,7 +466,7 @@ export function attach(store, carry = {}) {
       hunger: body.h.ghrelin, fear: body.h.adrenaline, melatonin: body.h.melatonin, dopamine: body.h.dopamine,
       face: reflex.state.face,
     };
-    const lr = mode === 'prenatal' ? 1 : learningSignal(body);
+    const lr = mode === 'prenatal' ? { M: 0, ach: 1 } : learningSignal(body, dt);
     for (let k = 0; k < n; k++) {
       if (mode === 'prenatal') { prenatalSenses(); C.prenatal++; }
       else {
@@ -455,7 +511,7 @@ export function attach(store, carry = {}) {
   }
 
   return {
-    version: ENGINE_VERSION, C, regionRate, input, reflex,
+    version: ENGINE_VERSION, C, regionRate, input, reflex, learn,
     get stepsPerSec() { return stepsPerSec; }, get spikesPerSec() { return spikesPerSec; },
     get prenatalFraction() { return Math.min(1, C.prenatal / PRENATAL_STEPS); },
     tick, motorOut, setEyes, sampleActivity,
@@ -465,7 +521,7 @@ export function attach(store, carry = {}) {
     async idle() { while (inflight > 0) await new Promise(r => setTimeout(r, 2)); await device.queue.onSubmittedWorkDone(); },
     get pushMode() { return pushState; },
     detach() { // hand over to the next engine version
-      pushDead = true; push = null; for (const b of pushBufs) b.destroy();
+      pushDead = true; push = null; for (const b of pushBufs) b.destroy(); Lbuf.destroy(); slowBuf.destroy();
       sample?.idxBuf.destroy(); sample?.outBuf.destroy(); sample?.readBuf.destroy(); accRead.destroy();
       return { ...C, reflex: reflex.save() };
     },

@@ -428,7 +428,7 @@ async function loop() {
       broadcast({
         t: 'state', asleep: body.asleep, hours: body.hours, h: body.h, glucose: body.glucose, energy: body.energy, stomach: body.stomach,
         rates: Array.from(rt.regionRate), sps: rt.stepsPerSec, spikes: rt.spikesPerSec, live: rt.C.liveSyn, prenatal: rt.prenatalFraction,
-        face: rt.reflex.state.face, paused, lastBackup, push: rt.pushMode,
+        face: rt.reflex.state.face, paused, lastBackup, push: rt.pushMode, learn: rt.learn && { M: +rt.learn.M.toFixed(3), ach: +rt.learn.ach.toFixed(2) },
       });
       if (phase === 'prenatal') broadcast({ t: 'phase', phase, text: 'Practicing before birth', frac: rt.prenatalFraction });
     }

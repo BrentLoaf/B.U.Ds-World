@@ -644,7 +644,7 @@ function frameBody() {
     refreshTop();
     if (brainOpen && s) {
       const i = link.info;
-      $('brainStats').textContent = `${fmtN(i?.N || 0)} neurons · ${fmtN((s.live || 0))} synapses · ${fmtN(s.spikes || 0)} spikes/s · ${Math.round(s.sps || 0)} steps/s (40 = real time) · Learning: on`;
+      $('brainStats').textContent = `${fmtN(i?.N || 0)} neurons · ${fmtN((s.live || 0))} synapses · ${fmtN(s.spikes || 0)} spikes/s · ${Math.round(s.sps || 0)} steps/s (40 = real time) · ${s.learn ? `Dopamine surprise ${s.learn.M >= 0 ? '+' : ''}${s.learn.M.toFixed(2)} · Attention ${s.learn.ach.toFixed(1)}` : 'Learning: on'}`;
       REGIONS.forEach((r, k) => { regionRows[k].querySelector('i').style.width = `${Math.min(100, Math.sqrt((s.rates[k] || 0) / 4) * 100)}%`; });
       const sr = $('selRate'); if (sr && viewer?.sel >= 0) sr.textContent = `${(s.rates[viewer.sel] || 0).toFixed(1)} spikes/s per neuron`;
       sizeNote();

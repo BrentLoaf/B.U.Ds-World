@@ -23,12 +23,29 @@ fn hash(x0: u32) -> u32 {
 }
 fn rnd(a: u32, b: u32) -> f32 { return f32(hash(a ^ hash(b)) >> 8u) / 16777216.0; }
 fn st(r: u32) -> u32 { return g.starts[r / 4u][r % 4u]; }
-fn regionOf(i: u32) -> u32 {
-  var r = 0u;
-  loop { if (r + 1u >= g.R) { break; } if (i < st(r + 1u)) { break; } r = r + 1u; }
-  return r;
+fn regionOf(i: u32) -> u32 { // binary search: the last region starting at or before i
+  var lo = 0u; var hi = g.R - 1u;
+  loop { if (lo >= hi) { break; } let mid = (lo + hi + 1u) / 2u; if (st(mid) <= i) { lo = mid; } else { hi = mid - 1u; } }
+  return lo;
 }
 fn f4(a: array<vec4<f32>, 8>, r: u32) -> f32 { return a[r / 4u][r % 4u]; }
+`;
+const LEARN = /* wgsl */`
+// ---- learning (engine v3) ----
+// Each synapse holds two half-floats: its weight and an eligibility trace (a short memory
+// of "these two cells just fired in order"). Two things change a weight:
+//  hebb: unsupervised spike-timing learning (cells that fire in order wire together)
+//  rl:   dopamine learning. When things turn out better or worse than expected (M, the
+//        reward prediction error), synapses that were recently eligible are strengthened
+//        or weakened: "do more of what just worked".
+struct Lp { M: f32, ach: f32, slowDecay: f32, pad: f32,
+  hebb: array<vec4<f32>, 8>, rl: array<vec4<f32>, 8>, slow: array<vec4<f32>, 8> };
+fn learnSyn(ev: u32, d: f32, hb: f32, rlr: f32, cap: f32) -> u32 {
+  let we = unpack2x16float(ev);
+  let el = we.y * 0.7 + d;
+  let w = clamp(we.x + hb * L.ach * d + rlr * L.M * el, 0.0, cap);
+  return pack2x16float(vec2<f32>(w, el));
+}
 `;
 
 // Leaky integrate-and-fire with adaptive threshold, STDP gated by dopamine.
@@ -50,6 +67,9 @@ ${push ? '' : '@group(0) @binding(4) var<storage, read> spPrev: array<u32>;'}
 @group(0) @binding(8) var<storage, read> sens: array<f32>;
 @group(0) @binding(9) var<storage, read_write> acc: array<atomic<u32>>;
 ${push ? '@group(0) @binding(10) var<storage, read_write> inp: array<atomic<i32>>;' : ''}
+@group(0) @binding(11) var<uniform> L: Lp;
+@group(0) @binding(12) var<storage, read_write> slowc: array<f32>;
+${LEARN}
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -69,18 +89,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var sum = 0.0;
   let base = li * g.K;
   let plastic = g.plastic != 0u && kind < 2u;
+  let cap = f4(g.cap, r); let hb = f4(L.hebb, r); let rlr = f4(L.rl, r);
 ${push ? `  sum = f32(atomicExchange(&inp[i], 0)) / ${FIX.toFixed(1)};
 ` : `  if (kind < 2u) {
     for (var k = 0u; k < g.K; k = k + 1u) {
       let e = syn[base + k];
       if (e.x == 0xffffffffu) { continue; }
       if ((spPrev[e.x >> 5u] & (1u << (e.x & 31u))) != 0u) {
-        var w = bitcast<f32>(e.y);
+        let w = unpack2x16float(e.y).x;
         sum = sum + w;
         // pre fired after post: depression (proportional to the post trace)
-        if (plastic && w > 0.0 && s.z > 0.05) {
-          w = max(0.0, w - g.lrMinus * s.z * w);
-          syn[base + k].y = bitcast<u32>(w);
+        if (plastic && w > 0.0) {
+          let d = select(0.0, -g.lrMinus * s.z * w, s.z > 0.05);
+          syn[base + k].y = learnSyn(e.y, d, hb, rlr, cap);
         }
       }
     }
@@ -95,7 +116,11 @@ ${push ? `  sum = f32(atomicExchange(&inp[i], 0)) / ${FIX.toFixed(1)};
     ext = f4(g.ext, r) * rnd(i, g.step * 7u + 1u);
     if (r == g.vplR) { ext = ext + sens[g.sensTouch + min(7u, u32(u * 8.0))] * 0.45; }
   }
-  var x = s.x * 0.86 + sum + ext;
+  // part of the input arrives slowly (NMDA-like): lets cells keep a thought going (working memory)
+  let sf = f4(L.slow, r);
+  let sc = slowc[i] * L.slowDecay + (1.0 - L.slowDecay) * sf * sum;
+  slowc[i] = sc;
+  var x = s.x * 0.86 + sum * (1.0 - sf) + sc + ext;
   if (rnd(i ^ g.seed, g.step * 7u + 3u) < f4(g.bias, r)) { x = x + 0.9; }
   let n = max(1u, st(r + 1u) - st(r));
   if (f32(cPrev[r]) / f32(n) > 0.03) { x = x * 0.5; }
@@ -111,17 +136,15 @@ ${push ? `  sum = f32(atomicExchange(&inp[i], 0)) / ${FIX.toFixed(1)};
     x = -0.4;
     // post fired after pre: potentiation (proportional to each pre trace), soft bound at cap
     if (plastic) {
-      let cap = f4(g.cap, r);
       for (var k = 0u; k < g.K; k = k + 1u) {
         let e = syn[base + k];
         if (e.x == 0xffffffffu) { continue; }
-        var w = bitcast<f32>(e.y);
-        if (w <= 0.0) { continue; }
+        let we = unpack2x16float(e.y);
+        if (we.x <= 0.0) { continue; }
         let pre = state[e.x].z;
-        if (pre > 0.05) {
-          w = w + g.lrPlus * pre * max(0.0, cap - w);
-          syn[base + k].y = bitcast<u32>(w);
-        }
+        if (pre <= 0.05 && abs(we.y) < 1e-5) { continue; }
+        let d = select(0.0, g.lrPlus * pre * max(0.0, cap - we.x), pre > 0.05);
+        syn[base + k].y = learnSyn(e.y, d, hb, rlr, cap);
       }
     }
     s.z = min(1.0, s.z + 1.0);
@@ -179,6 +202,8 @@ ${UNIFORMS}
 @group(0) @binding(5) var<storage, read> off: array<u32>;
 @group(0) @binding(6) var<storage, read> idx: array<u32>;
 @group(0) @binding(7) var<storage, read_write> inp: array<atomic<i32>>;
+@group(0) @binding(8) var<uniform> L: Lp;
+${LEARN}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let q = gid.x;
@@ -189,12 +214,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = idx[e];
     let ev = syn[slot];
     if (ev.x != s) { continue; } // pruned since the index was built
-    var w = bitcast<f32>(ev.y);
+    let we = unpack2x16float(ev.y);
     let t = c.start + slot / g.K;
-    atomicAdd(&inp[t], i32(round(w * ${FIX.toFixed(1)})));
-    if (g.plastic != 0u && w > 0.0) {
+    atomicAdd(&inp[t], i32(round(we.x * ${FIX.toFixed(1)})));
+    if (g.plastic != 0u && we.x > 0.0) {
       let z = state[t].z;
-      if (z > 0.05) { w = max(0.0, w - g.lrMinus * z * w); syn[slot].y = bitcast<u32>(w); }
+      if (z > 0.05 || abs(we.y) >= 1e-5) {
+        let r = regionOf(t);
+        let d = select(0.0, -g.lrMinus * z * we.x, z > 0.05);
+        syn[slot].y = learnSyn(ev.y, d, f4(L.hebb, r), f4(L.rl, r), f4(g.cap, r));
+      }
     }
   }
 }`;
@@ -248,7 +277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var k = 0u; k < g.K; k = k + 1u) {
     let e = syn[li * g.K + k];
     if (e.x == 0xffffffffu) { continue; }
-    let w = bitcast<f32>(e.y);
+    let w = unpack2x16float(e.y).x;
     if (w > 0.0 && w < pr.x * cap && rnd(i * 131u + k, g.step) < pr.y) {
       syn[li * g.K + k] = vec2<u32>(0xffffffffu, 0u);
     } else { n = n + 1u; }
@@ -271,4 +300,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (k < arrayLength(&idx)) { p = p | (u32(clamp(state[idx[k]].z, 0.0, 1.0) * 255.0) << (b * 8u)); }
   }
   out[q] = p;
+}`;
+
+// One-time upgrade of old brains: weights from 32-bit floats to [half weight, half eligibility].
+export const CONVERT_WGSL = /* wgsl */`
+struct C { start: u32, count: u32, rowStride: u32, p: u32 };
+@group(0) @binding(0) var<uniform> c: C;
+@group(0) @binding(1) var<storage, read_write> syn: array<vec2<u32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let li = gid.x + gid.y * c.rowStride;
+  if (li >= c.count) { return; }
+  let K = arrayLength(&syn) / c.count;
+  for (var k = 0u; k < K; k = k + 1u) {
+    let e = syn[li * K + k];
+    if (e.x != 0xffffffffu) { syn[li * K + k].y = pack2x16float(vec2<f32>(bitcast<f32>(e.y), 0.0)); }
+  }
 }`;

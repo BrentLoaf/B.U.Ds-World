@@ -82,3 +82,14 @@
   sleep/wake notifications, real clock, pointer lock, pick up/put down, motor-driven body + voice,
   caregiver avatar face, BUD.exe + GitHub Actions release with a Windows smoke test (v0.2.1).
 - Next: "growing up" wiring review + prenatal timing on real hardware, then learning.
+
+## Learning, engine v3 (Dec 18)
+- Synapses store [half weight, half eligibility]. Old brains are upgraded once on the GPU (C.wfmt = 2).
+- Spike-timing learning (hebb) per area, scaled by attention (acetylcholine-like: novelty and surprise).
+- Dopamine learning (rl): reward prediction error M = reward - expected; eligible synapses move with M.
+  Reward = body wellbeing change + faces/voices/touch + curiosity (sensory surprise, novelty).
+- Slow (NMDA-like) input share per area -> persistent activity (working memory), strongest in PFC.
+- Hippocampus learns ~6x faster awake; in sleep it learns little and fires sharp-wave ripples
+  (bursts every ~1.5 s) so cortex relearns the day's patterns (replay / consolidation).
+- Not yet: explicit global-workspace ignition, cerebellar error learning, explicit predictive coding,
+  self-model. These are next.

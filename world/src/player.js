@@ -25,6 +25,7 @@ export function createPlayer(camera, world, canvas, mats) {
     if (e.pointerType === 'touch') P.touch = true;
     if (e.pointerType === 'mouse') {
       P.touch = false;
+      if (e.button === 2) { P.rotating = true; return; }
       if (P.locked) { if (e.button === 0) P.click({}); return; }
       if (!P.lockBlocked && canvas.requestPointerLock) {
         try { const r = canvas.requestPointerLock(); r?.catch?.(() => { P.lockBlocked = true; }); } catch { P.lockBlocked = true; }
@@ -34,7 +35,11 @@ export function createPlayer(camera, world, canvas, mats) {
     drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; moved = 0;
     canvas.setPointerCapture(e.pointerId);
   });
+  addEventListener('pointerup', (e) => { if (e.button === 2) P.rotating = false; });
+  addEventListener('mouseup', (e) => { if (e.button === 2) P.rotating = false; });
+  canvas.addEventListener('mousedown', (e) => { if (e.button === 2) P.rotating = true; });
   canvas.addEventListener('pointermove', (e) => {
+    if (P.rotating && P.held) { P.turnHeld(e.movementX, e.movementY); return; }
     if (P.locked) { look(e.movementX, e.movementY, 0.0022); return; }
     if (!drag || drag.id !== e.pointerId) {
       if (e.pointerType === 'mouse') P.pointer = [e.clientX, e.clientY];
@@ -58,11 +63,14 @@ export function createPlayer(camera, world, canvas, mats) {
     if (e.target.tagName === 'INPUT') return;
     P.keys.add(e.code);
     if (e.code === 'Space' && !e.repeat) P.jump();
-    if (e.code === 'KeyQ' || e.code === 'KeyG') P.drop(false);
-    if (e.code === 'KeyE' && !e.repeat) P.toggleCarry();
+    if (e.code === 'KeyE' && !e.repeat) P.use();
+    if (e.code === 'KeyQ' && !e.repeat && P.held) { P.charge = 0.0001; P.onCharge?.(0); }
   });
-  addEventListener('keyup', (e) => P.keys.delete(e.code));
-  addEventListener('blur', () => P.keys.clear());
+  addEventListener('keyup', (e) => {
+    P.keys.delete(e.code);
+    if (e.code === 'KeyQ' && P.charge > 0) { const c = Math.min(1, P.charge); P.charge = 0; P.onCharge?.(-1); P.drop(true, c); }
+  });
+  addEventListener('blur', () => { P.keys.clear(); P.rotating = false; if (P.charge) { P.charge = 0; P.onCharge?.(-1); } });
 
   // ----- touch joystick -----
   const joy = document.getElementById('joystick'), stick = document.getElementById('stick');
@@ -95,29 +103,53 @@ export function createPlayer(camera, world, canvas, mats) {
     }
     return null;
   };
+  // E: pick up what you're looking at (a toy, or B.U.D); E again puts it down gently
+  P.use = () => {
+    if (P.held) return P.drop(false);
+    if (P.carrying) return P.putDown();
+    const it = P.pickAt();
+    if (it?.kind === 'toy' && it.distance < 2.6) return P.grab(it.data);
+    if (it?.kind === 'toy') return P.onHint?.('Walk closer to pick that up');
+    return P.toggleCarry();
+  };
+  // click: pat B.U.D, use the TV and switches. Toys are picked up with E (on touch screens: tap)
   P.click = (e) => {
-    if (P.carrying) { P.putDown(); return; }
-    if (P.held) { P.drop(true); return; }
+    if (P.held || P.carrying) return;
     const it = P.pickAt(e.clientX, e.clientY);
     if (!it) return;
-    if (it.kind === 'toy' && it.distance < 2.6) P.grab(it.data);
-    else P.onInteract?.(it);
+    if (it.kind === 'toy') { if (P.touch && it.distance < 2.6) P.grab(it.data); else if (!P.touch) P.onHint?.('Press E to pick that up'); return; }
+    P.onInteract?.(it);
+  };
+  const yawQ = new THREE.Quaternion(), upV = new THREE.Vector3(0, 1, 0), tq = new THREE.Quaternion(), cq = new THREE.Quaternion(), rq = new THREE.Quaternion(), axV = new THREE.Vector3();
+  P.holdRel = new THREE.Quaternion(); // held toy's orientation relative to the way you face
+  P.charge = 0; P.rotating = false;
+  P.turnHeld = (dx, dy) => {
+    yawQ.setFromAxisAngle(upV, P.yaw);
+    // turn around your up axis (left/right) and your sideways axis (up/down)
+    rq.setFromAxisAngle(upV, dx * 0.01); P.holdRel.premultiply(rq);
+    rq.setFromAxisAngle(axV.set(1, 0, 0), dy * 0.01); P.holdRel.premultiply(rq);
   };
   P.grab = (toy) => {
     P.held = toy; toy.body.wakeUp(); toy.body.angularDamping = 0.9;
+    yawQ.setFromAxisAngle(upV, P.yaw);
+    const q = toy.body.quaternion; P.holdRel.set(q.x, q.y, q.z, q.w).premultiply(yawQ.clone().invert());
     P.holdDist = THREE.MathUtils.clamp(toy.mesh.position.distanceTo(camera.position), 0.6, 1.0);
-    document.getElementById('btnDrop').classList.remove('hidden');
+    document.getElementById('btnDrop').classList.remove('hidden'); document.getElementById('btnThrow').classList.remove('hidden');
   };
-  P.drop = (throwIt) => {
+  // throwIt: power 0..1 (from how long Q was held). Otherwise it's let go gently, with no spin.
+  P.drop = (throwIt, power = 0.4) => {
     if (!P.held) return;
     const b = P.held.body; b.angularDamping = 0.15;
     if (throwIt) {
       const dir = new THREE.Vector3(); camera.getWorldDirection(dir);
-      b.velocity.set(dir.x * 5.5, dir.y * 5.5 + 1.2, dir.z * 5.5);
-      b.angularVelocity.set(Math.random() * 6 - 3, Math.random() * 6 - 3, Math.random() * 6 - 3);
+      const sp = 1.5 + power * 6;
+      b.velocity.set(dir.x * sp, dir.y * sp + 0.6 + power * 0.8, dir.z * sp);
+      b.angularVelocity.set(Math.random() * 4 - 2, Math.random() * 4 - 2, Math.random() * 4 - 2);
+    } else {
+      b.velocity.scale(0.2, b.velocity); b.angularVelocity.set(0, 0, 0);
     }
     P.held = null;
-    document.getElementById('btnDrop').classList.add('hidden');
+    document.getElementById('btnDrop').classList.add('hidden'); document.getElementById('btnThrow').classList.add('hidden');
   };
   // ----- carrying B.U.D (gently; he is never thrown) -----
   P.bud = null; P.carrying = false;
@@ -159,7 +191,13 @@ export function createPlayer(camera, world, canvas, mats) {
       tgt.copy(camera.position).addScaledVector(dir, P.holdDist);
       const b = P.held.body;
       b.velocity.set((tgt.x - b.position.x) * 14, (tgt.y - b.position.y) * 14, (tgt.z - b.position.z) * 14);
-      b.angularVelocity.scale(0.9, b.angularVelocity);
+      yawQ.setFromAxisAngle(upV, P.yaw);
+      tq.copy(P.holdRel).premultiply(yawQ);
+      cq.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+      rq.copy(tq).multiply(cq.invert()); if (rq.w < 0) { rq.x = -rq.x; rq.y = -rq.y; rq.z = -rq.z; rq.w = -rq.w; }
+      const ang = 2 * Math.acos(Math.min(1, rq.w)), sn = Math.sqrt(Math.max(1e-9, 1 - rq.w * rq.w));
+      b.angularVelocity.set(rq.x / sn * ang * 10, rq.y / sn * ang * 10, rq.z / sn * ang * 10);
+      if (P.charge > 0) { P.charge += dt; P.onCharge?.(Math.min(1, P.charge)); }
       if (b.position.distanceTo(new CANNON.Vec3(tgt.x, tgt.y, tgt.z)) > 1.5) P.drop(false);
     }
 

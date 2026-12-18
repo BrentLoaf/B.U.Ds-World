@@ -184,3 +184,6 @@ body.locked #help { opacity: 0.55; }
 #backupBox button:disabled { opacity: 0.5; cursor: default; }
 #backupBox input { flex: 1; min-width: 140px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0,0,0,0.25); color: inherit; font: inherit; }
 #backupWhere { word-break: break-all; }
+
+#throwBar { position: fixed; left: 50%; top: calc(50% + 28px); transform: translateX(-50%); width: 120px; height: 6px; border-radius: 3px; background: rgba(0,0,0,0.35); overflow: hidden; z-index: 6; pointer-events: none; }
+#throwBar i { display: block; height: 100%; width: 0; background: #ffd27f; }

@@ -61,7 +61,7 @@ export function createBody() {
   B.stomach = 0; B.tryptophan = 0.5;
   // gentle touch (pat, stroke). Repeated touch habituates; a hard bump is felt as pain instead.
   B.touch = (s) => {
-    if (s > 0.6) { B.sig.pain = clamp(B.sig.pain + 0.5 * s); B.sig.alarm = clamp(B.sig.alarm + 0.3 * s); return; }
+    if (s > 0.7) { B.sig.pain = clamp(B.sig.pain + 0.5 * s); B.sig.alarm = clamp(B.sig.alarm + 0.3 * s); return; }
     B.sig.ct = clamp(B.sig.ct + s * 0.5 * (1 - B.sig.hab));
     B.sig.hab = clamp(B.sig.hab + 0.12 * s);
   };

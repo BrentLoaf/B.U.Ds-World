@@ -165,7 +165,7 @@ link.on('updateStatus', (m) => {
 player.onHover = (it) => {
   $('crosshair').classList.toggle('hot', !!it);
   const tip = $('hoverTip');
-  if (it) { tip.textContent = it.kind === 'toy' ? it.name : it.kind === 'tv' ? 'TV' : it.kind === 'bud' ? 'Click to pat · E to pick up' : it.name; tip.classList.add('show'); }
+  if (it) { tip.textContent = it.kind === 'toy' ? (isTouch ? it.name : `${it.name} · E to pick up`) : it.kind === 'tv' ? 'TV' : it.kind === 'bud' ? 'Click to pat · E to pick up' : it.name; tip.classList.add('show'); }
   else tip.classList.remove('show');
 };
 player.onInteract = (it) => {
@@ -185,7 +185,11 @@ player.onTooFar = () => toast('Walk closer to B.U.D to pick him up');
 $('btnCarry').onclick = () => { player.toggleCarry(); refreshCarry(); };
 function setCeiling(on) { room.setCeiling(on); $('lightBtn').textContent = on ? 'Lights off' : 'Lights on'; }
 $('btnJump').onclick = () => player.jump();
-$('btnDrop').onclick = () => player.drop(true);
+$('btnDrop').onclick = () => { player.drop(false); refreshHeld(); };
+$('btnThrow').onclick = () => { player.drop(true, 0.45); refreshHeld(); };
+function refreshHeld() { $('btnThrow').classList.toggle('hidden', !player.held); $('btnDrop').classList.toggle('hidden', !player.held); }
+player.onHint = (t) => toast(t);
+player.onCharge = (c) => { const b = $('throwBar'); b.classList.toggle('hidden', c < 0); if (c >= 0) b.firstElementChild.style.width = `${Math.round(c * 100)}%`; };
 player.onLockChange = (locked) => document.body.classList.toggle('locked', locked);
 
 // collisions -> sounds and touch
@@ -198,14 +202,16 @@ for (const toy of room.toys) {
     if (e.body === bud.body) {
       bud.state.touchT = Math.min(1, v / 3);
       const rel = p.y - bud.body.position.y;
-      link.send({ t: 'touch', s: Math.min(1, v / 4), part: rel > 0.4 ? 0 : 2 });
+      // how hard it hits depends on weight and speed, so a dropped or handed toy is just a touch
+      const hit = Math.min(1, v * toy.body.mass / 3.5);
+      link.send({ t: 'touch', s: hit, part: rel > 0.4 ? 0 : 2 });
     }
   });
 }
 // a landing after being dropped is a bump too
 bud.body.addEventListener('collide', (e) => {
   const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
-  if (v > 1.2 && !bud.state.carried) link.send({ t: 'touch', s: Math.min(1, v / 5), part: 3 });
+  if (v > 1.5 && !bud.state.carried && !e.body.toy) link.send({ t: 'touch', s: Math.min(1, (v - 1.5) / 4), part: 3 });
 });
 
 // where a sound is, relative to his head: az + = his left, el + = up
@@ -496,6 +502,7 @@ const grip = { held: [null, null], feelT: [0, 0], holdT: [0, 0] };
 const handPos = [new THREE.Vector3(), new THREE.Vector3()], gTmp = new THREE.Vector3();
 const TEST_GRIP = new URLSearchParams(location.search).has('testgrip');
 let testT = 4;
+
 function updateGrip(dt) {
   if (TEST_GRIP && link.live()) {
     testT -= dt;

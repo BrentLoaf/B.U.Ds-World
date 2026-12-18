@@ -121,10 +121,10 @@ export function createPlayer(camera, world, canvas, mats) {
   };
   // ----- carrying B.U.D (gently; he is never thrown) -----
   P.bud = null; P.carrying = false;
-  P.canCarry = () => P.bud && !P.held && camera.position.distanceTo(P.bud.headPosition()) < 2.0;
+  P.canCarry = () => P.bud && !P.held && camera.position.distanceTo(P.bud.headPosition()) < 2.4;
   P.toggleCarry = () => {
     if (P.carrying) return P.putDown();
-    if (!P.canCarry()) return;
+    if (!P.canCarry()) { if (P.bud && !P.held) P.onTooFar?.(); return; }
     P.carrying = true; P.holdDist = 0.6; P.bud.setCarried(true); P.onCarry?.(true);
   };
   P.putDown = () => {

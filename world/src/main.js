@@ -163,6 +163,7 @@ function refreshCarry() {
   b.classList.toggle('hidden', !(player.carrying || player.canCarry()));
   b.textContent = player.carrying ? 'Put down' : 'Pick up';
 }
+player.onTooFar = () => toast('Walk closer to B.U.D to pick him up');
 $('btnCarry').onclick = () => { player.toggleCarry(); refreshCarry(); };
 function setCeiling(on) { room.setCeiling(on); $('lightBtn').textContent = on ? 'Lights off' : 'Lights on'; }
 $('btnJump').onclick = () => player.jump();
@@ -206,21 +207,22 @@ audio.onSound = (pos, loud) => {
 
 // ---------- talk (mic) & say (text) ----------
 const talkBtn = $('btnTalk');
+// Talk is a toggle: click (or press V) to start, again to stop
+let talking = false;
 async function talkStart() {
-  try { await audio.startMic(() => camera.position); talkBtn.classList.add('live'); }
-  catch { toast('Microphone is blocked here. Open the app in its own tab, or use Say to type instead.'); }
+  talking = true; talkBtn.classList.add('live'); talkBtn.querySelector('span:last-child')?.replaceChildren('Talking');
+  try { await audio.startMic(() => camera.position); }
+  catch { talkEnd(); toast('Microphone is blocked here. Open the app in its own tab, or use Say to type instead.'); }
 }
-function talkEnd() { audio.stopMic(); talkBtn.classList.remove('live'); }
-talkBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); talkStart(); });
-talkBtn.addEventListener('pointerup', talkEnd);
-talkBtn.addEventListener('pointerleave', talkEnd);
+function talkEnd() { talking = false; audio.stopMic(); talkBtn.classList.remove('live'); talkBtn.querySelector('span:last-child')?.replaceChildren('Talk'); }
+const talkToggle = () => (talking ? talkEnd() : talkStart());
+talkBtn.addEventListener('click', (e) => { e.preventDefault(); talkToggle(); });
 addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
-  if (e.code === 'KeyV' && !e.repeat) talkStart();
+  if (e.code === 'KeyV' && !e.repeat) talkToggle();
   if (e.code === 'Enter') { e.preventDefault(); openSay(); }
   if (e.code === 'Escape') { togglePanel('tvPanel', false); closeBrain(); $('sayBox').classList.add('hidden'); $('confirmStop').classList.add('hidden'); }
 });
-addEventListener('keyup', (e) => { if (e.code === 'KeyV') talkEnd(); });
 
 function openSay() { freeMouse(); $('sayBox').classList.remove('hidden'); $('sayInput').focus(); }
 $('btnSay').onclick = () => { $('sayBox').classList.toggle('hidden'); if (!$('sayBox').classList.contains('hidden')) { freeMouse(); $('sayInput').focus(); } };
@@ -443,7 +445,21 @@ link.on('motor', (m) => {
   voice.drive(m.m, bud.state.asleep);
 });
 
+// one error must never freeze the room: report it to the core log and keep going
+const reported = new Set();
+function report(e) {
+  const msg = String(e?.stack || e?.message || e).slice(0, 600);
+  if (reported.has(msg) || reported.size > 20) return;
+  reported.add(msg); console.error(e);
+  link.send({ t: 'log', msg });
+}
+addEventListener('error', (e) => report(e.error || e.message));
+addEventListener('unhandledrejection', (e) => report(e.reason));
 function frame() {
+  requestAnimationFrame(frame);
+  try { frameBody(); } catch (e) { report(e); }
+}
+function frameBody() {
   const dt = Math.min(0.05, clock.getDelta());
   t += dt;
 
@@ -476,7 +492,7 @@ function frame() {
 
   // senses -> core
   eyeT -= dt;
-  if (eyeT < 0) { eyeT = 1 / 15; if (link.connected) seeThroughEyes(); if (brainOpen && EYE) drawEyes(); }
+  if (eyeT < 0) { eyeT = 1 / 15; if (link.live()) seeThroughEyes(); if (brainOpen && EYE) drawEyes(); }
   const bands = audio.earBands();
   earT -= dt;
   if (earT < 0 && link.connected) {
@@ -518,7 +534,6 @@ function frame() {
   if (brainOpen && viewer) viewer.render();
   else if (!brainOpen) renderer.render(scene, camera);
   if (!$('voicePanel').classList.contains('hidden')) voice.draw();
-  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 

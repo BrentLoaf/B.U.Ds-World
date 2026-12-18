@@ -33,18 +33,23 @@ fn f4(a: array<vec4<f32>, 8>, r: u32) -> f32 { return a[r / 4u][r % 4u]; }
 
 // Leaky integrate-and-fire with adaptive threshold, STDP gated by dopamine.
 // state: x = membrane, y = slow firing rate (homeostasis), z = spike trace, w = threshold
-export const STEP_WGSL = /* wgsl */`
+// Two ways to collect input:
+//  pull: every neuron checks all of its incoming synapses each step (simple, heavy)
+//  push: only neurons that just fired send to their targets (same result, far less work)
+export const FIX = 65536.0; // fixed-point scale for summed input in push mode
+function makeStep(push) { return /* wgsl */`
 ${UNIFORMS}
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(1) var<uniform> c: C;
 @group(0) @binding(2) var<storage, read_write> syn: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> state: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> spPrev: array<u32>;
+${push ? '' : '@group(0) @binding(4) var<storage, read> spPrev: array<u32>;'}
 @group(0) @binding(5) var<storage, read_write> spNext: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> cPrev: array<u32>;
 @group(0) @binding(7) var<storage, read_write> cNext: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> sens: array<f32>;
 @group(0) @binding(9) var<storage, read_write> acc: array<atomic<u32>>;
+${push ? '@group(0) @binding(10) var<storage, read_write> inp: array<atomic<i32>>;' : ''}
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -64,7 +69,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var sum = 0.0;
   let base = li * g.K;
   let plastic = g.plastic != 0u && kind < 2u;
-  if (kind < 2u) {
+${push ? `  sum = f32(atomicExchange(&inp[i], 0)) / ${FIX.toFixed(1)};
+` : `  if (kind < 2u) {
     for (var k = 0u; k < g.K; k = k + 1u) {
       let e = syn[base + k];
       if (e.x == 0xffffffffu) { continue; }
@@ -79,6 +85,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
   }
+`}
   var ext = 0.0;
   if (kind == 2u) { ext = sens[j]; }
   else if (kind == 3u) {
@@ -128,6 +135,97 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   s.w = thrBase + (s.w - thrBase) * 0.97;
   s.x = x;
   state[i] = s;
+}`; }
+export const STEP_WGSL = makeStep(false);
+export const STEP_PUSH_WGSL = makeStep(true);
+
+// Push mode, part 1: list the neurons that fired last step. list[0] = how many.
+export const MAX_SPIKES = 65535 * 64;
+export const COMPACT_WGSL = /* wgsl */`
+@group(0) @binding(0) var<storage, read> spPrev: array<u32>;
+@group(0) @binding(1) var<storage, read_write> list: array<atomic<u32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+  let q = gid.x + gid.y * nw.x * 256u;
+  if (q >= arrayLength(&spPrev)) { return; }
+  var w = spPrev[q];
+  if (w == 0u) { return; }
+  let n = countOneBits(w);
+  let base = atomicAdd(&list[0], n);
+  var k = 0u;
+  loop {
+    if (w == 0u) { break; }
+    let b = firstTrailingBit(w);
+    if (base + k < ${MAX_SPIKES}u) { atomicStore(&list[1u + base + k], q * 32u + b); }
+    w = w & (w - 1u);
+    k = k + 1u;
+  }
+}`;
+// part 2: how many threads part 3 needs (indirect dispatch)
+export const ARGS_WGSL = /* wgsl */`
+@group(0) @binding(0) var<storage, read> list: array<u32>;
+@group(0) @binding(1) var<storage, read_write> args: array<u32>;
+@compute @workgroup_size(1)
+fn main() { let n = min(list[0], ${MAX_SPIKES}u); args[0] = (n + 63u) / 64u; args[1] = 1u; args[2] = 1u; }`;
+// part 3: each neuron that fired adds its weight to every target (and depresses
+// synapses onto targets that fired just before it: pre-after-post STDP)
+export const PUSH_WGSL = /* wgsl */`
+${UNIFORMS}
+@group(0) @binding(0) var<uniform> g: G;
+@group(0) @binding(1) var<uniform> c: C;
+@group(0) @binding(2) var<storage, read_write> syn: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> state: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> list: array<u32>;
+@group(0) @binding(5) var<storage, read> off: array<u32>;
+@group(0) @binding(6) var<storage, read> idx: array<u32>;
+@group(0) @binding(7) var<storage, read_write> inp: array<atomic<i32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let q = gid.x;
+  if (q >= min(list[0], ${MAX_SPIKES}u)) { return; }
+  let s = list[1u + q];
+  let a = off[s]; let b = off[s + 1u];
+  for (var e = a; e < b; e = e + 1u) {
+    let slot = idx[e];
+    let ev = syn[slot];
+    if (ev.x != s) { continue; } // pruned since the index was built
+    var w = bitcast<f32>(ev.y);
+    let t = c.start + slot / g.K;
+    atomicAdd(&inp[t], i32(round(w * ${FIX.toFixed(1)})));
+    if (g.plastic != 0u && w > 0.0) {
+      let z = state[t].z;
+      if (z > 0.05) { w = max(0.0, w - g.lrMinus * z * w); syn[slot].y = bitcast<u32>(w); }
+    }
+  }
+}`;
+// Building the push index (once per engine start): count, then fill, each target's slots by source.
+export const DEG_WGSL = /* wgsl */`
+struct C { start: u32, count: u32, rowStride: u32, p: u32 };
+@group(0) @binding(0) var<uniform> c: C;
+@group(0) @binding(1) var<storage, read> syn: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read_write> cnt: array<atomic<u32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let li = gid.x + gid.y * c.rowStride;
+  if (li >= c.count) { return; }
+  let K = arrayLength(&syn) / c.count;
+  for (var k = 0u; k < K; k = k + 1u) { let e = syn[li * K + k]; if (e.x != 0xffffffffu) { atomicAdd(&cnt[e.x], 1u); } }
+}`;
+export const FILL_WGSL = /* wgsl */`
+struct C { start: u32, count: u32, rowStride: u32, p: u32 };
+@group(0) @binding(0) var<uniform> c: C;
+@group(0) @binding(1) var<storage, read> syn: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read_write> cur: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> idx: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let li = gid.x + gid.y * c.rowStride;
+  if (li >= c.count) { return; }
+  let K = arrayLength(&syn) / c.count;
+  for (var k = 0u; k < K; k = k + 1u) {
+    let e = syn[li * K + k];
+    if (e.x != 0xffffffffu) { let p = atomicAdd(&cur[e.x], 1u); idx[p] = li * K + k; }
+  }
 }`;
 
 // Pruning: weak excitatory synapses are removed (overproduce, then trim). Counts live synapses.

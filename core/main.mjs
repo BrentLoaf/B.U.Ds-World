@@ -292,6 +292,7 @@ function onMessage(ws, m) {
     case 'checkUpdate': checkUpdate(); break;
     case 'tv': tv.play(String(m.url || '')); break;
     case 'backupNow': doBackup('manual'); break;
+    case 'log': log(`[room] ${String(m.msg).slice(0, 600)}`); break;
   }
 }
 
@@ -330,7 +331,7 @@ async function loop() {
       broadcast({
         t: 'state', asleep: body.asleep, hours: body.hours, h: body.h, glucose: body.glucose, energy: body.energy, stomach: body.stomach,
         rates: Array.from(rt.regionRate), sps: rt.stepsPerSec, spikes: rt.spikesPerSec, live: rt.C.liveSyn, prenatal: rt.prenatalFraction,
-        face: rt.reflex.state.face, paused, lastBackup,
+        face: rt.reflex.state.face, paused, lastBackup, push: rt.pushMode,
       });
       if (phase === 'prenatal') broadcast({ t: 'phase', phase, text: 'Practicing before birth', frac: rt.prenatalFraction });
     }

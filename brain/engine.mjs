@@ -3,14 +3,16 @@
 import { Worker } from 'node:worker_threads';
 import { REGIONS, R, RI, KIND, planCounts, MC, POOL_BASE, MOTOR_CHANNELS, TOUCH_PARTS, COCHLEA_PER, positionOf } from './brainmap.mjs';
 import { buildTables } from './wiring.mjs';
-import { STEP_WGSL, PRUNE_WGSL, GATHER_WGSL } from './shaders.mjs';
+import { STEP_WGSL, STEP_PUSH_WGSL, PRUNE_WGSL, GATHER_WGSL, COMPACT_WGSL, ARGS_WGSL, PUSH_WGSL, DEG_WGSL, FILL_WGSL, MAX_SPIKES } from './shaders.mjs';
 import { createReflexes } from './reflexes.mjs';
 
-export const ENGINE_VERSION = 1;
+export const ENGINE_VERSION = 2; // 2: push mode (only neurons that fire do work)
 export const K = 128;
 export const STEP_DT = 1 / 40;           // one step = 25 ms of brain time
 export const PRENATAL_STEPS = +(process.env.BUD_PRENATAL_STEPS || 90000); // ~37 minutes of brain time before birth
-export const BYTES_PER_NEURON = K * 8 + 16 + 0.25;
+// synapses (8 B) + push index (4 B) per slot, neuron state, spike bits, per-chunk offsets
+export const BYTES_PER_NEURON = K * 12 + 16 + 0.25 + 8 * 4 + 8;
+export const PRENATAL_SPEED = +(process.env.BUD_PRENATAL_SPEED || 8); // before birth: 8x real time, so the card isn't flat out
 const GPU = () => globalThis.GPUBufferUsage;
 
 export function planFor(budgetBytes, eyeRes) {
@@ -114,6 +116,87 @@ export function attach(store, carry = {}) {
   const pruneBG = store.chunks.map(ch => device.createBindGroup({ layout: prunePipe.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
     { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.live } }, { binding: 4, resource: { buffer: store.prune } }] }));
+
+  // ---- push mode: built in the background; pull mode runs until it is ready ----
+  const pushPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(PUSH_WGSL), entryPoint: 'main' } });
+  const stepPushPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(STEP_PUSH_WGSL), entryPoint: 'main' } });
+  const compactPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(COMPACT_WGSL), entryPoint: 'main' } });
+  const argsPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(ARGS_WGSL), entryPoint: 'main' } });
+  let push = null, pushState = 'building', pushDead = false;
+  const pushBufs = [];
+  async function buildPush() {
+    const t0 = Date.now();
+    const B = (size, usage) => { const b = device.createBuffer({ size: Math.max(16, Math.ceil(size / 16) * 16), usage }); pushBufs.push(b); return b; };
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    const words = store.words;
+    const inp = B(N * 4, S.STORAGE | S.COPY_DST);
+    const list = B((MAX_SPIKES + 1) * 4 > (N + 1) * 4 ? (N + 1) * 4 : (MAX_SPIKES + 1) * 4, S.STORAGE | S.COPY_DST);
+    const args = B(16, S.STORAGE | S.INDIRECT);
+    const cnt = B(N * 4, S.STORAGE | S.COPY_DST | S.COPY_SRC);
+    const cntRead = device.createBuffer({ size: Math.max(16, N * 4), usage: S.MAP_READ | S.COPY_DST });
+    const degPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(DEG_WGSL), entryPoint: 'main' } });
+    const fillPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(FILL_WGSL), entryPoint: 'main' } });
+    const per = [];
+    for (const ch of store.chunks) {
+      if (pushDead) break;
+      // count each source's synapses in this chunk
+      let enc = device.createCommandEncoder();
+      enc.clearBuffer(cnt);
+      let pass = enc.beginComputePass(); pass.setPipeline(degPipe);
+      pass.setBindGroup(0, device.createBindGroup({ layout: degPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: ch.ubuf } }, { binding: 1, resource: { buffer: ch.buf } }, { binding: 2, resource: { buffer: cnt } }] }));
+      pass.dispatchWorkgroups(ch.x, ch.y); pass.end();
+      enc.copyBufferToBuffer(cnt, 0, cntRead, 0, N * 4);
+      device.queue.submit([enc.finish()]);
+      await cntRead.mapAsync(globalThis.GPUMapMode.READ);
+      const deg = new Uint32Array(cntRead.getMappedRange().slice(0, N * 4)); cntRead.unmap();
+      const off = new Uint32Array(N + 1);
+      for (let i = 0; i < N; i++) off[i + 1] = off[i] + deg[i];
+      const total = off[N];
+      const offBuf = B((N + 1) * 4, S.STORAGE | S.COPY_DST);
+      const idxBuf = B(total * 4, S.STORAGE);
+      device.queue.writeBuffer(offBuf, 0, off);
+      device.queue.writeBuffer(cnt, 0, off, 0, N); // cursor starts at each source's offset
+      enc = device.createCommandEncoder();
+      pass = enc.beginComputePass(); pass.setPipeline(fillPipe);
+      pass.setBindGroup(0, device.createBindGroup({ layout: fillPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: ch.ubuf } }, { binding: 1, resource: { buffer: ch.buf } }, { binding: 2, resource: { buffer: cnt } }, { binding: 3, resource: { buffer: idxBuf } }] }));
+      pass.dispatchWorkgroups(ch.x, ch.y); pass.end();
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      per.push({ ch, offBuf, idxBuf });
+    }
+    cntRead.destroy();
+    const vErr = await device.popErrorScope(), mErr = await device.popErrorScope();
+    if (pushDead) return;
+    if (vErr || mErr) {
+      for (const b of pushBufs) b.destroy(); pushBufs.length = 0;
+      pushState = `off (${(mErr || vErr).message.slice(0, 80)})`;
+      console.log(`[brain] push mode unavailable, staying in pull mode: ${pushState}`);
+      return;
+    }
+    const compactBG = [0, 1].map(p => device.createBindGroup({ layout: compactPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: store.spikes[p] } }, { binding: 1, resource: { buffer: list } }] }));
+    const argsBG = device.createBindGroup({ layout: argsPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: list } }, { binding: 1, resource: { buffer: args } }] });
+    const pushBG = per.map(({ ch, offBuf, idxBuf }) => device.createBindGroup({ layout: pushPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } }, { binding: 2, resource: { buffer: ch.buf } },
+      { binding: 3, resource: { buffer: store.state } }, { binding: 4, resource: { buffer: list } }, { binding: 5, resource: { buffer: offBuf } },
+      { binding: 6, resource: { buffer: idxBuf } }, { binding: 7, resource: { buffer: inp } }] }));
+    const stepBGp = store.chunks.map(ch => [0, 1].map(p => device.createBindGroup({ layout: stepPushPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: store.g } }, { binding: 1, resource: { buffer: ch.ubuf } },
+      { binding: 2, resource: { buffer: ch.buf } }, { binding: 3, resource: { buffer: store.state } },
+      { binding: 5, resource: { buffer: store.spikes[1 - p] } },
+      { binding: 6, resource: { buffer: store.cnts[p] } }, { binding: 7, resource: { buffer: store.cnts[1 - p] } },
+      { binding: 8, resource: { buffer: store.sens } }, { binding: 9, resource: { buffer: store.acc } }, { binding: 10, resource: { buffer: inp } }] })));
+    const cw = Math.ceil(words / 256), cx = Math.min(cw, 65535), cy = Math.ceil(cw / cx);
+    // in-flight steps already queued in pull mode don't touch inp, so it starts clean
+    push = { list, args, compactBG, argsBG, pushBG, stepBGp, cx, cy };
+    pushState = 'on';
+    console.log(`[brain] push mode on (index built in ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+  }
+  if (process.env.BUD_PULL) pushState = 'off (forced)'; else buildPush().catch((e) => { pushState = `off (${e.message})`; console.log('[brain] push build failed:', e.message); });
 
   // uniforms
   const gU = new Uint32Array(212), gF = new Float32Array(gU.buffer);
@@ -251,10 +334,22 @@ export function attach(store, carry = {}) {
     gF.set(bias, OFF.bias); gF.set(ext, OFF.ext);
     device.queue.writeBuffer(store.g, 0, gU);
     enc.clearBuffer(store.spikes[1 - parity]); enc.clearBuffer(store.cnts[1 - parity]);
-    const pass = enc.beginComputePass();
-    pass.setPipeline(stepPipe);
-    store.chunks.forEach((ch, ci) => { pass.setBindGroup(0, stepBG[ci][parity]); pass.dispatchWorkgroups(ch.x, ch.y); });
-    pass.end();
+    if (push) {
+      enc.clearBuffer(push.list, 0, 16);
+      const pass = enc.beginComputePass();
+      pass.setPipeline(compactPipe); pass.setBindGroup(0, push.compactBG[parity]); pass.dispatchWorkgroups(push.cx, push.cy);
+      pass.setPipeline(argsPipe); pass.setBindGroup(0, push.argsBG); pass.dispatchWorkgroups(1);
+      pass.setPipeline(pushPipe);
+      push.pushBG.forEach((bg) => { pass.setBindGroup(0, bg); pass.dispatchWorkgroupsIndirect(push.args, 0); });
+      pass.setPipeline(stepPushPipe);
+      store.chunks.forEach((ch, ci) => { pass.setBindGroup(0, push.stepBGp[ci][parity]); pass.dispatchWorkgroups(ch.x, ch.y); });
+      pass.end();
+    } else {
+      const pass = enc.beginComputePass();
+      pass.setPipeline(stepPipe);
+      store.chunks.forEach((ch, ci) => { pass.setBindGroup(0, stepBG[ci][parity]); pass.dispatchWorkgroups(ch.x, ch.y); });
+      pass.end();
+    }
     parity = 1 - parity;
     accSteps++;
   }
@@ -300,14 +395,14 @@ export function attach(store, carry = {}) {
 
   // ---- main tick: run as many steps as brain time allows ----
   // mode: 'prenatal' (fast as possible), 'live' (real time), 'paused'
-  let acc = 0, readT = 0;
+  let acc = 0, readT = 0, preAcc = 0;
   async function tick(dt, body, mode) {
     if (mode === 'paused') return;
     statT += dt;
     if (statT >= 1) { stepsPerSec = stepsDone / statT; spikesPerSec = spikeSum; stepsDone = 0; statT = 0; }
     if (inflight >= 2) return;
     let n;
-    if (mode === 'prenatal') n = 8;
+    if (mode === 'prenatal') { preAcc = Math.min(preAcc + dt * PRENATAL_SPEED / STEP_DT, 16); n = Math.min(8, Math.floor(preAcc)); preAcc -= n; }
     else { acc = Math.min(acc + dt, STEP_DT * 8); n = Math.floor(acc / STEP_DT); acc -= n * STEP_DT; }
     if (!n) return;
     const d = {
@@ -368,7 +463,9 @@ export function attach(store, carry = {}) {
     touchPart(part, s) { touch[part] = Math.min(2, touch[part] + s); },
     setCochlea(bands) { input.cochlea.set(bands.subarray ? bands.subarray(0, 64) : bands.slice(0, 64)); },
     async idle() { while (inflight > 0) await new Promise(r => setTimeout(r, 2)); await device.queue.onSubmittedWorkDone(); },
+    get pushMode() { return pushState; },
     detach() { // hand over to the next engine version
+      pushDead = true; push = null; for (const b of pushBufs) b.destroy();
       sample?.idxBuf.destroy(); sample?.outBuf.destroy(); sample?.readBuf.destroy(); accRead.destroy();
       return { ...C, reflex: reflex.save() };
     },
